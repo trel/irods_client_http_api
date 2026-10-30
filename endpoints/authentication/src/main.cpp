@@ -59,7 +59,6 @@ namespace irods::http::handler
 	{
 		std::string authorization{_encoded_data};
 		boost::trim(authorization);
-		logging::debug("{}: Authorization value (trimmed): [{}]", __func__, authorization);
 
 		constexpr auto max_creds_size = 128;
 		std::uint64_t size{max_creds_size};
@@ -94,8 +93,6 @@ namespace irods::http::handler
 				if (iter == std::end(hdrs)) {
 					return _sess_ptr->send(fail(status_type::bad_request));
 				}
-
-				logging::debug(*_sess_ptr, "{}: Authorization value: [{}]", fn, iter->value());
 
 				// Basic Auth case
 				if (const auto pos{iter->value().find("Basic ")}; pos != std::string_view::npos) {

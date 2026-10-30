@@ -110,15 +110,22 @@ namespace irods::http
 		// for API operations which need to stream large amounts of data (e.g. writing to a data object).
 		const auto& req_ = parser_->get();
 
-		// Print the headers.
+		// Print the headers. Values of headers that carry credentials or other
+		// bearer secrets are never written to the log.
 		for (auto&& h : req_.base()) {
-			logging::debug(*this, "{}: Header: ({}, {})", __func__, h.name_string(), h.value());
+			if (irods::http::is_sensitive_header(h.name_string())) {
+				logging::debug(*this, "{}: Header: ({}, [redacted])", __func__, h.name_string());
+			}
+			else {
+				logging::debug(*this, "{}: Header: ({}, {})", __func__, h.name_string(), h.value());
+			}
 		}
 
-		// Print the components of the request URL.
+		// Print the components of the request URL. The query string is omitted
+		// because it may contain tickets.
 		logging::debug(*this, "{}: Method: {}", __func__, req_.method_string());
 		logging::debug(*this, "{}: Version: {}", __func__, req_.version());
-		logging::debug(*this, "{}: Target: {}", __func__, req_.target());
+		logging::debug(*this, "{}: Target: {}", __func__, irods::http::redact_query_string(req_.target()));
 		logging::debug(*this, "{}: Keep Alive: {}", __func__, req_.keep_alive());
 		logging::debug(*this, "{}: Has Content Length: {}", __func__, req_.has_content_length());
 		logging::debug(*this, "{}: Chunked: {}", __func__, req_.chunked());

@@ -151,6 +151,18 @@ namespace irods::http
 
 	auto encode(std::string_view _to_encode) -> std::string;
 
+	// Returns a short, non-reversible identifier for a secret (e.g. a bearer token)
+	// that is safe to write to logs. It allows log lines about the same secret to be
+	// correlated without exposing the secret itself.
+	auto token_fingerprint(std::string_view _secret) -> std::string;
+
+	// Returns true if the value of the named HTTP header must never be written to logs.
+	auto is_sensitive_header(std::string_view _header_name) -> bool;
+
+	// Returns the request target with the query string removed. Query strings may carry
+	// tickets and other secrets.
+	auto redact_query_string(std::string_view _target) -> std::string_view;
+
 	// Implements the algorithm at https://url.spec.whatwg.org/?utm_source=chatgpt.com#urlencoded-parsing.
 	auto parse_urlencoded_data(const std::string_view _urlencoded_string)
 		-> std::unordered_map<std::string, std::string>;

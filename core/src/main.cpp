@@ -999,7 +999,7 @@ class process_stash_eviction_manager
 				const auto erase_value{erase_token || erase_state};
 
 				if (erase_token) {
-					logging::debug("Evicted bearer token [{}].", _k);
+					logging::debug("Evicted bearer token [{}].", irods::http::token_fingerprint(_k));
 				}
 				else if (erase_state) {
 					logging::debug("Evicted state [{}].", _k);

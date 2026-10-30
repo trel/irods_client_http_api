@@ -7,6 +7,8 @@
 #include "irods/private/http_api/version.hpp"
 
 #include <boost/algorithm/string.hpp>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 
 // clang-format off
 namespace beast = boost::beast; // from <boost/beast.hpp>
@@ -85,10 +87,21 @@ namespace irods::http::openid
 		// Send request & receive response
 		auto res{tcp_stream->communicate(req)};
 
-		logging::debug("{}: Received the following response: [{}]", __func__, res.body());
-
 		// JSONize response
-		return nlohmann::json::parse(res.body());
+		auto body = nlohmann::json::parse(res.body());
+
+		// Only the names of the returned members are logged. The values describe the
+		// end user and the token and do not belong in the log.
+		if (body.is_object()) {
+			std::vector<std::string> members;
+			members.reserve(body.size());
+			for (const auto& [k, v] : body.items()) {
+				members.push_back(k);
+			}
+			logging::debug("{}: Introspection response contains members: [{}]", __func__, fmt::join(members, ", "));
+		}
+
+		return body;
 	} // hit_introspection_endpoint
 
 	auto validate_using_introspection_endpoint(const std::string& _bearer_token) -> std::optional<nlohmann::json>

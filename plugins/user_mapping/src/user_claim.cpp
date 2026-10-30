@@ -84,12 +84,27 @@ auto user_mapper_match(const char* _param, char** _match) -> int
 		return 1;
 	}
 
-	spdlog::debug("{}: Attempting match of _param [{}].", __func__, _param);
+	spdlog::debug("{}: Attempting match.", __func__);
 	try {
-		auto res{match(nlohmann::json::parse(_param))};
+		const auto params{nlohmann::json::parse(_param)};
+
+		// Log only the names of the claims. Their values identify the end user and
+		// do not belong in the log.
+		if (params.is_object()) {
+			std::string claim_names;
+			for (const auto& [k, v] : params.items()) {
+				if (!claim_names.empty()) {
+					claim_names += ", ";
+				}
+				claim_names += k;
+			}
+			spdlog::debug("{}: Claims available for matching: [{}].", __func__, claim_names);
+		}
+
+		auto res{match(params)};
 
 		if (res) {
-			spdlog::debug("{}: Matched _param [{}] to user [{}].", __func__, _param, *res);
+			spdlog::debug("{}: Matched claims to user [{}].", __func__, *res);
 			char* matched_username{strdup(res->c_str())};
 
 			*_match = matched_username;

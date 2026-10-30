@@ -33,12 +33,17 @@
 #include <boost/url.hpp>
 
 #include <curl/curl.h>
+#include <openssl/evp.h>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <jwt-cpp/jwt.h>
 #include <jwt-cpp/traits/nlohmann-json/traits.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -116,6 +121,45 @@ namespace irods::http
 		curl_free(tmp_encoded_data);
 		return encoded_data;
 	} // encode
+
+	auto token_fingerprint(std::string_view _secret) -> std::string
+	{
+		std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+		unsigned int digest_size = 0;
+
+		if (1 != EVP_Digest(_secret.data(), _secret.size(), digest.data(), &digest_size, EVP_sha256(), nullptr)) {
+			return "unavailable";
+		}
+
+		// 12 hex characters (48 bits) is plenty for correlating log lines and reveals
+		// nothing useful about the secret.
+		constexpr auto fingerprint_bytes = 6;
+		return fmt::format("{:02x}", fmt::join(std::span{digest.data(), fingerprint_bytes}, ""));
+	} // token_fingerprint
+
+	auto is_sensitive_header(std::string_view _header_name) -> bool
+	{
+		static constexpr std::array sensitive_headers{
+			std::string_view{"authorization"},
+			std::string_view{"proxy-authorization"},
+			std::string_view{"cookie"},
+			std::string_view{"set-cookie"},
+			std::string_view{"irods-api-request-ticket"},
+			std::string_view{"irods-api-request-parallel-write-handle"}};
+
+		return std::any_of(std::begin(sensitive_headers), std::end(sensitive_headers), [&_header_name](auto _h) {
+			return boost::iequals(_h, _header_name);
+		});
+	} // is_sensitive_header
+
+	auto redact_query_string(std::string_view _target) -> std::string_view
+	{
+		if (const auto pos = _target.find('?'); pos != std::string_view::npos) {
+			return _target.substr(0, pos);
+		}
+
+		return _target;
+	} // redact_query_string
 
 	auto parse_urlencoded_data(const std::string_view _urlencoded_string)
 		-> std::unordered_map<std::string, std::string>
@@ -306,8 +350,6 @@ namespace irods::http
 			return {.response = fail(status_type::bad_request)};
 		}
 
-		logging::debug("{}: Authorization value: [{}]", __func__, iter->value());
-
 		auto pos = iter->value().find("Bearer ");
 		if (std::string_view::npos == pos) {
 			logging::debug("{}: Malformed authorization header.", __func__);
@@ -316,7 +358,7 @@ namespace irods::http
 
 		std::string bearer_token{iter->value().substr(pos + 7)};
 		boost::trim(bearer_token);
-		logging::debug("{}: Bearer token: [{}]", __func__, bearer_token);
+		logging::debug("{}: Bearer token fingerprint: [{}]", __func__, token_fingerprint(bearer_token));
 
 		// Verify the bearer token is known to the server. If not, return an error.
 		auto mapped_value{irods::http::process_stash::find(bearer_token)};
@@ -361,7 +403,7 @@ namespace irods::http
 				}
 
 				if (json_res.empty()) {
-					logging::error("{}: Could not find bearer token matching [{}].", __func__, bearer_token);
+					logging::error("{}: Could not find bearer token matching [{}].", __func__, token_fingerprint(bearer_token));
 					return {.response = fail(status_type::unauthorized)};
 				}
 
@@ -376,18 +418,18 @@ namespace irods::http
 			}
 
 			logging::debug("{}: No 'openid_connect' stanza found in server configuration.", __func__);
-			logging::error("{}: Could not find bearer token matching [{}].", __func__, bearer_token);
+			logging::error("{}: Could not find bearer token matching [{}].", __func__, token_fingerprint(bearer_token));
 			return {.response = fail(status_type::unauthorized)};
 		}
 
 		auto* client_info{boost::any_cast<authenticated_client_info>(&*mapped_value)};
 		if (client_info == nullptr) {
-			logging::error("{}: Could not find bearer token matching [{}].", __func__, bearer_token);
+			logging::error("{}: Could not find bearer token matching [{}].", __func__, token_fingerprint(bearer_token));
 			return {.response = fail(status_type::unauthorized)};
 		}
 
 		if (std::chrono::steady_clock::now() >= client_info->expires_at) {
-			logging::error("{}: Session for bearer token [{}] has expired.", __func__, bearer_token);
+			logging::error("{}: Session for bearer token [{}] has expired.", __func__, token_fingerprint(bearer_token));
 			return {.response = fail(status_type::unauthorized)};
 		}
 
