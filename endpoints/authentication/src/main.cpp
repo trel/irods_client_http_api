@@ -62,13 +62,20 @@ namespace irods::http::handler
 		std::string authorization{_encoded_data};
 		boost::trim(authorization);
 
-		constexpr auto max_creds_size = 128;
+		// Large enough for the longest username#zone and password iRODS accepts, with room
+		// to spare. Inputs that do not fit, or that are not valid base64, are rejected rather
+		// than processed as a partially decoded buffer.
+		constexpr auto max_creds_size = 1024;
 		std::uint64_t size{max_creds_size};
 		std::array<std::uint8_t, max_creds_size> creds{};
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
 		const auto ec = irods::base64_decode(
 			reinterpret_cast<unsigned char*>(authorization.data()), authorization.size(), creds.data(), &size);
-		logging::debug("{}: base64 - error code=[{}], decoded size=[{}]", __func__, ec, size);
+
+		if (ec != 0 || size > max_creds_size) {
+			logging::debug("{}: Could not decode Basic credentials: base64 error code=[{}].", __func__, ec);
+			return {"", ""};
+		}
 
 		// NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
 		std::string_view sv{reinterpret_cast<char*>(creds.data()), size};
