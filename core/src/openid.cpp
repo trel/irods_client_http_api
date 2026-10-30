@@ -802,12 +802,47 @@ namespace irods::http::openid
 			// 'typ' is case insensitive
 			auto token_type{boost::to_lower_copy<std::string>(_jwt.get_type())};
 
-			// Manually verify 'typ' matches what is specified in OJWT
-			// Allow for 'JWT'. Typical pre OJWT use had such claims, based on the JWT standard.
-			// See OJWT Section 4
-			if (!(token_type == "at+jwt" || token_type == "application/at+jwt" || token_type == "jwt")) {
-				logging::error("{}: Access Token with [typ] of type [{}] is not supported.", __func__, token_type);
-				return std::nullopt;
+			// Manually verify 'typ' matches what is specified in OJWT (RFC 9068 Section 4).
+			//
+			// 'JWT' is accepted for compatibility with providers that predate RFC 9068, but
+			// only when the token does not look like an OpenID Connect ID Token. ID Tokens are
+			// issued to the same client_id by the same issuer and would otherwise pass every
+			// check below, even though they are routinely exposed to browsers and logs and are
+			// not meant to grant access to resources. Administrators who control the provider
+			// can require 'at+jwt' outright via [require_at_jwt_type].
+			static const auto require_at_jwt_type =
+				irods::http::globals::oidc_configuration().value("require_at_jwt_type", false);
+
+			const auto is_at_jwt = (token_type == "at+jwt" || token_type == "application/at+jwt");
+
+			if (!is_at_jwt) {
+				if (token_type != "jwt" || require_at_jwt_type) {
+					logging::error("{}: Access Token with [typ] of type [{}] is not supported.", __func__, token_type);
+					return std::nullopt;
+				}
+
+				// OpenID Connect Core 1.0 Sections 2, 3.1.3.6 and 3.3.2.11: these claims are
+				// defined for ID Tokens and never appear in access tokens.
+				for (const auto* id_token_claim : {"nonce", "at_hash", "c_hash"}) {
+					if (_jwt.has_payload_claim(id_token_claim)) {
+						logging::error(
+							"{}: Token carries ID Token claim [{}]. ID Tokens are not accepted as access tokens.",
+							__func__,
+							id_token_claim);
+						return std::nullopt;
+					}
+				}
+
+				// Some providers (e.g. Keycloak) mark ID Tokens with a [typ] payload claim of "ID".
+				if (_jwt.has_payload_claim("typ")) {
+					const auto& payload_typ = _jwt.get_payload_claim("typ");
+					if (payload_typ.get_type() == jwt::json::type::string &&
+					    boost::iequals(payload_typ.as_string(), "ID"))
+					{
+						logging::error("{}: Token is an ID Token. ID Tokens are not accepted as access tokens.", __func__);
+						return std::nullopt;
+					}
+				}
 			}
 
 			// We do not currently support JWEs

@@ -284,6 +284,9 @@ constexpr auto default_jsonschema() -> std::string_view
                                 "allow_insecure_provider_url": {
                                     "type": "boolean"
                                 },
+                                "require_at_jwt_type": {
+                                    "type": "boolean"
+                                },
                                 "tls_certificate_directories": {
                                     "type": "array",
                                     "items": {

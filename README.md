@@ -344,6 +344,14 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
                 // Set to 0 to disable caching. Optional. Defaults to 60.
                 "introspection_cache_timeout_in_seconds": 60,
 
+                // When true, local validation only accepts access tokens whose
+                // JOSE header "typ" is "at+jwt" (RFC 9068). When false, a "typ"
+                // of "JWT" is also accepted for older providers, but tokens
+                // carrying ID Token claims ("nonce", "at_hash", "c_hash", or a
+                // payload "typ" of "ID") are always rejected. Optional.
+                // Defaults to false.
+                "require_at_jwt_type": false,
+
                 // The number of seconds between periodic refreshes of the JWKS
                 // used for local validation. A refresh is also attempted when a
                 // token names an unknown key id, so key rotation at the
