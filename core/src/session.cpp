@@ -24,6 +24,21 @@ namespace irods::http::endpoint_operation
 	auto op_write_streaming(irods::http::session_pointer_type _sess_ptr) -> void;
 } // namespace irods::http::endpoint_operation
 
+namespace
+{
+	// When OpenID Connect is configured, resolving a client's identity may require a
+	// network round-trip to the provider (introspection, or a JWKS refresh). Handlers
+	// resolve the identity before posting their work to the background pool, so that
+	// round-trip would otherwise block one of the few HTTP request threads. In that
+	// configuration the handler itself is invoked on the background pool instead.
+	auto handlers_run_on_background_pool() -> bool
+	{
+		static const auto oidc_enabled = irods::http::globals::configuration().contains(
+			nlohmann::json::json_pointer{"/http_server/authentication/openid_connect"});
+		return oidc_enabled;
+	} // handlers_run_on_background_pool
+} // anonymous namespace
+
 namespace irods::http
 {
 	session::session(
@@ -138,6 +153,11 @@ namespace irods::http
 				const auto res = boost::urls::parse_origin_form(req_.target());
 				if (res && res->segments().back() == "data-objects") {
 					if ("write" == req_.base()["irods-api-request-op"]) {
+						if (handlers_run_on_background_pool()) {
+							return irods::http::globals::background_task(
+								[self = shared_from_this()] { endpoint_operation::op_write_streaming(self); });
+						}
+
 						return endpoint_operation::op_write_streaming(shared_from_this());
 					}
 				}
@@ -195,6 +215,21 @@ namespace irods::http
 			}
 
 			if (const auto iter = req_handlers_->find(*path); iter != std::end(*req_handlers_)) {
+				if (handlers_run_on_background_pool()) {
+					irods::http::globals::background_task(
+						[self = shared_from_this(), handler = iter->second, req = std::move(req_)]() mutable {
+							try {
+								handler(self, req);
+							}
+							catch (const std::exception& e) {
+								namespace logging = irods::http::log;
+								logging::error(*self, "{}: {}", "on_read_body", e.what());
+								self->send(irods::http::fail(boost::beast::http::status::internal_server_error));
+							}
+						});
+					return;
+				}
+
 				(iter->second)(shared_from_this(), req_);
 				return;
 			}

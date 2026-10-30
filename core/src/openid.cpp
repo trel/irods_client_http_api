@@ -9,11 +9,132 @@
 #include <boost/algorithm/string.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <mutex>
+#include <shared_mutex>
+#include <span>
+#include <stdexcept>
+#include <unordered_map>
 
 // clang-format off
 namespace beast = boost::beast; // from <boost/beast.hpp>
 namespace net   = boost::asio;  // from <boost/asio.hpp>
 // clang-format on
+
+namespace
+{
+	using jwks_type = jwt::jwks<jwt::traits::nlohmann_json>;
+
+	//
+	// JWKS cache
+	//
+	// The JWKS was previously fetched once into a function-local static and never
+	// refreshed, which meant key rotation at the provider broke all logins until the
+	// HTTP API was restarted, and a compromised key could not be rotated out.
+	//
+
+	struct jwks_cache_type
+	{
+		std::shared_mutex mtx;
+		std::optional<jwks_type> jwks;
+		std::chrono::steady_clock::time_point last_refresh{};
+		std::chrono::steady_clock::time_point last_refresh_attempt{};
+	}; // struct jwks_cache_type
+
+	// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+	jwks_cache_type g_jwks_cache;
+
+	// A client presenting tokens with unknown key ids must not be able to make the
+	// HTTP API hammer the provider. Forced refreshes are limited to this cadence.
+	constexpr std::chrono::seconds min_interval_between_forced_jwks_refreshes{60};
+
+	//
+	// Introspection cache
+	//
+	// Every request carrying an opaque token previously resulted in a synchronous
+	// round-trip to the provider. Results are cached briefly, keyed by the SHA-256
+	// of the token, so that a burst of requests from one client costs one round-trip.
+	//
+
+	struct introspection_cache_entry
+	{
+		std::optional<nlohmann::json> result;
+		std::chrono::steady_clock::time_point expires_at;
+	}; // struct introspection_cache_entry
+
+	// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
+	std::mutex g_introspection_cache_mtx;
+	std::unordered_map<std::string, introspection_cache_entry> g_introspection_cache;
+	// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+	// Upper bound on cached introspection results. This exists only to bound memory
+	// if a client floods the server with distinct tokens.
+	constexpr std::size_t max_cached_introspection_results = 10000;
+
+	auto introspection_cache_timeout() -> std::chrono::seconds
+	{
+		static const auto seconds =
+			irods::http::globals::oidc_configuration().value("introspection_cache_timeout_in_seconds", 60);
+		return std::chrono::seconds{seconds};
+	} // introspection_cache_timeout
+
+	auto jwks_refresh_interval() -> std::chrono::seconds
+	{
+		static const auto seconds =
+			irods::http::globals::oidc_configuration().value("jwks_refresh_interval_in_seconds", 3600);
+		return std::chrono::seconds{seconds};
+	} // jwks_refresh_interval
+
+	auto sha256_hex(std::string_view _data) -> std::string
+	{
+		std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+		unsigned int digest_size = 0;
+
+		if (1 != EVP_Digest(_data.data(), _data.size(), digest.data(), &digest_size, EVP_sha256(), nullptr)) {
+			throw std::runtime_error{"SHA-256 digest failed."};
+		}
+
+		return fmt::format("{:02x}", fmt::join(std::span{digest.data(), digest_size}, ""));
+	} // sha256_hex
+
+	auto find_cached_introspection_result(const std::string& _key) -> std::optional<introspection_cache_entry>
+	{
+		const std::scoped_lock lk{g_introspection_cache_mtx};
+
+		if (const auto iter = g_introspection_cache.find(_key); iter != std::end(g_introspection_cache)) {
+			if (std::chrono::steady_clock::now() < iter->second.expires_at) {
+				return iter->second;
+			}
+
+			g_introspection_cache.erase(iter);
+		}
+
+		return std::nullopt;
+	} // find_cached_introspection_result
+
+	auto cache_introspection_result(
+		const std::string& _key,
+		std::optional<nlohmann::json> _result,
+		std::chrono::steady_clock::time_point _expires_at) -> void
+	{
+		const std::scoped_lock lk{g_introspection_cache_mtx};
+
+		if (g_introspection_cache.size() >= max_cached_introspection_results) {
+			const auto now = std::chrono::steady_clock::now();
+			std::erase_if(g_introspection_cache, [&now](const auto& _item) { return now >= _item.second.expires_at; });
+
+			if (g_introspection_cache.size() >= max_cached_introspection_results) {
+				return;
+			}
+		}
+
+		g_introspection_cache.insert_or_assign(_key, introspection_cache_entry{std::move(_result), _expires_at});
+	} // cache_introspection_result
+} // anonymous namespace
 
 namespace irods::http::openid
 {
@@ -104,7 +225,53 @@ namespace irods::http::openid
 		return body;
 	} // hit_introspection_endpoint
 
+	/// Validates an access token by calling the introspection endpoint. See
+	/// validate_using_introspection_endpoint() for the caching wrapper.
+	auto validate_using_introspection_endpoint_uncached(const std::string& _bearer_token)
+		-> std::optional<nlohmann::json>;
+
 	auto validate_using_introspection_endpoint(const std::string& _bearer_token) -> std::optional<nlohmann::json>
+	{
+		namespace logging = irods::http::log;
+
+		const auto ttl = introspection_cache_timeout();
+
+		if (ttl.count() <= 0) {
+			return validate_using_introspection_endpoint_uncached(_bearer_token);
+		}
+
+		const auto key = sha256_hex(_bearer_token);
+
+		if (const auto cached = find_cached_introspection_result(key); cached) {
+			logging::trace("{}: Using cached introspection result.", __func__);
+			return cached->result;
+		}
+
+		auto result = validate_using_introspection_endpoint_uncached(_bearer_token);
+
+		auto expires_at = std::chrono::steady_clock::now() + ttl;
+
+		// Never cache a positive result beyond the token's own expiration.
+		if (result) {
+			if (const auto exp_iter = result->find("exp"); exp_iter != std::end(*result) && exp_iter->is_number()) {
+				const auto exp_time = std::chrono::system_clock::time_point{std::chrono::seconds{exp_iter->get<std::time_t>()}};
+				const auto remaining = exp_time - std::chrono::system_clock::now();
+				if (remaining <= std::chrono::seconds{0}) {
+					logging::warn("{}: Introspection reported an active token that has already expired.", __func__);
+					return std::nullopt;
+				}
+				const auto remaining_steady = std::chrono::duration_cast<std::chrono::steady_clock::duration>(remaining);
+				expires_at = std::min(expires_at, std::chrono::steady_clock::now() + remaining_steady);
+			}
+		}
+
+		cache_introspection_result(key, result, expires_at);
+
+		return result;
+	} // validate_using_introspection_endpoint
+
+	auto validate_using_introspection_endpoint_uncached(const std::string& _bearer_token)
+		-> std::optional<nlohmann::json>
 	{
 		namespace logging = irods::http::log;
 
@@ -193,7 +360,7 @@ namespace irods::http::openid
 		}
 
 		return json_res;
-	} // validate_using_introspection_endpoint
+	} // validate_using_introspection_endpoint_uncached
 
 	/// Fetches JWKs from the location specified by the OpenID Provider.
 	///
@@ -239,6 +406,94 @@ namespace irods::http::openid
 
 		return res.body();
 	} // fetch_jwks_from_openid_provider
+
+	auto refresh_jwks() -> bool
+	{
+		namespace logging = irods::http::log;
+
+		{
+			const std::scoped_lock lk{g_jwks_cache.mtx};
+			g_jwks_cache.last_refresh_attempt = std::chrono::steady_clock::now();
+		}
+
+		try {
+			// Fetch and parse outside of the lock. Network I/O must never block readers.
+			auto jwks = jwt::parse_jwks<jwt::traits::nlohmann_json>(fetch_jwks_from_openid_provider());
+
+			const std::scoped_lock lk{g_jwks_cache.mtx};
+			g_jwks_cache.jwks = std::move(jwks);
+			g_jwks_cache.last_refresh = std::chrono::steady_clock::now();
+			logging::debug("{}: JWKS cache refreshed.", __func__);
+			return true;
+		}
+		catch (const std::exception& e) {
+			logging::error("{}: Could not refresh JWKS from OpenID Provider: {}", __func__, e.what());
+			return false;
+		}
+	} // refresh_jwks
+
+	/// Returns a copy of the cached JWKS, fetching it first if the cache is empty.
+	///
+	/// \param[in] _force If true, a refresh is attempted before returning, subject to a
+	///                   minimum interval between forced refreshes.
+	auto get_jwks(bool _force) -> std::optional<jwks_type>
+	{
+		bool needs_refresh = false;
+
+		{
+			const std::shared_lock lk{g_jwks_cache.mtx};
+			const auto now = std::chrono::steady_clock::now();
+
+			if (!g_jwks_cache.jwks) {
+				needs_refresh = (now - g_jwks_cache.last_refresh_attempt >= min_interval_between_forced_jwks_refreshes) ||
+				                g_jwks_cache.last_refresh_attempt == std::chrono::steady_clock::time_point{};
+			}
+			else if (_force) {
+				needs_refresh = now - g_jwks_cache.last_refresh_attempt >= min_interval_between_forced_jwks_refreshes;
+			}
+		}
+
+		if (needs_refresh) {
+			refresh_jwks();
+		}
+
+		const std::shared_lock lk{g_jwks_cache.mtx};
+		return g_jwks_cache.jwks;
+	} // get_jwks
+
+	auto periodic_maintenance() -> void
+	{
+		namespace logging = irods::http::log;
+
+		{
+			const std::scoped_lock lk{g_introspection_cache_mtx};
+			const auto now = std::chrono::steady_clock::now();
+			const auto n = std::erase_if(
+				g_introspection_cache, [&now](const auto& _item) { return now >= _item.second.expires_at; });
+			if (n > 0) {
+				logging::trace("{}: Evicted [{}] expired introspection results.", __func__, n);
+			}
+		}
+
+		const auto& validation_method =
+			irods::http::globals::oidc_configuration().at("access_token_validation_method").get_ref<const std::string&>();
+
+		if (validation_method != "local_validation") {
+			return;
+		}
+
+		bool stale = false;
+
+		{
+			const std::shared_lock lk{g_jwks_cache.mtx};
+			stale = !g_jwks_cache.jwks ||
+			        std::chrono::steady_clock::now() - g_jwks_cache.last_refresh >= jwks_refresh_interval();
+		}
+
+		if (stale) {
+			refresh_jwks();
+		}
+	} // periodic_maintenance
 
 	/// Adds the specified symmetric algorithm \p _alg to the verifier \p _verifier, using the secrets provided in the
 	/// HTTP API configuration.
@@ -524,9 +779,6 @@ namespace irods::http::openid
 		namespace logging = irods::http::log;
 
 		try {
-			// Parse the JWKs discovered from the OpenID Provider
-			static auto jwks{jwt::parse_jwks<jwt::traits::nlohmann_json>(fetch_jwks_from_openid_provider())};
-
 			// Handling missing 'typ'
 			if (!_jwt.has_type()) {
 				logging::error("{}: invalid JWT, missing [typ].", __func__);
@@ -588,6 +840,21 @@ namespace irods::http::openid
 				return std::nullopt;
 			}
 
+			// Obtain the JWKS discovered from the OpenID Provider. If the token names a key
+			// id that is not in the cache, the provider may have rotated keys, so one
+			// (rate-limited) refresh is attempted before rejecting the token.
+			auto jwks = get_jwks(false);
+
+			if (jwks && _jwt.has_key_id() && !jwks->has_jwk(_jwt.get_key_id())) {
+				logging::debug("{}: Unknown [kid]. Refreshing JWKS.", __func__);
+				jwks = get_jwks(true);
+			}
+
+			if (!jwks) {
+				logging::error("{}: JWKS is unavailable. Cannot validate token.", __func__);
+				return std::nullopt;
+			}
+
 			// Begin building up the JWT verifier...
 			auto verifier{
 				jwt::verify<jwt::traits::nlohmann_json>()
@@ -598,7 +865,7 @@ namespace irods::http::openid
 					.with_audience(
 						irods::http::globals::oidc_configuration().at("client_id").get_ref<const std::string&>())};
 
-			add_algorithms_to_verifier(verifier, jwks, _jwt);
+			add_algorithms_to_verifier(verifier, *jwks, _jwt);
 
 			// Attempt token validation
 			std::error_code ec;

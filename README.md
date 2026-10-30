@@ -323,6 +323,20 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
                 // - introspection: Validate access tokens according to RFC 7662.
                 "access_token_validation_method": "local_validation",
 
+                // The number of seconds the result of an introspection request
+                // is cached. While cached, requests presenting the same access
+                // token do not contact the OpenID Provider. A token revoked at
+                // the provider therefore remains usable for at most this long.
+                // Positive results are never cached beyond the token's "exp".
+                // Set to 0 to disable caching. Optional. Defaults to 60.
+                "introspection_cache_timeout_in_seconds": 60,
+
+                // The number of seconds between periodic refreshes of the JWKS
+                // used for local validation. A refresh is also attempted when a
+                // token names an unknown key id, so key rotation at the
+                // provider is picked up promptly. Optional. Defaults to 3600.
+                "jwks_refresh_interval_in_seconds": 3600,
+
                 // Defines relevant information related to the User Mapping plugin system.
                 // Allows for the selection and configuration of the plugin.
                 "user_mapping": {

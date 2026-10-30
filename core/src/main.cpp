@@ -4,6 +4,7 @@
 #include "irods/private/http_api/log.hpp"
 #include "irods/private/http_api/session.hpp"
 #include "irods/private/http_api/transport.hpp"
+#include "irods/private/http_api/openid.hpp"
 #include "irods/private/http_api/process_stash.hpp"
 #include "irods/private/http_api/rate_limiter.hpp"
 #include "irods/private/http_api/version.hpp"
@@ -271,6 +272,14 @@ constexpr auto default_jsonschema() -> std::string_view
                                 },
                                 "require_aud_member_from_introspection_endpoint": {
                                     "type": "boolean"
+                                },
+                                "introspection_cache_timeout_in_seconds": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "jwks_refresh_interval_in_seconds": {
+                                    "type": "integer",
+                                    "minimum": 1
                                 },
                                 "tls_certificate_directories": {
                                     "type": "array",
@@ -550,6 +559,8 @@ auto print_configuration_template() -> void
                 "client_secret": "<string>",
                 "require_aud_member_from_introspection_endpoint": false,
                 "access_token_validation_method": "local_validation",
+                "introspection_cache_timeout_in_seconds": 60,
+                "jwks_refresh_interval_in_seconds": 3600,
                 "user_mapping": {{
                     "plugin_path": "<string>",
                     "configuration": {{
@@ -1041,6 +1052,21 @@ class process_stash_eviction_manager
 				logging::trace("Evicted [{}] stale authentication rate limiting counters.", n);
 			}
 
+			// Maintain the OpenID caches. Refreshing the JWKS performs network I/O, so
+			// this runs on the background thread pool.
+			static const auto oidc_enabled = irods::http::globals::configuration().contains(
+				json::json_pointer{"/http_server/authentication/openid_connect"});
+			if (oidc_enabled) {
+				irods::http::globals::background_task([] {
+					try {
+						irods::http::openid::periodic_maintenance();
+					}
+					catch (const std::exception& e) {
+						logging::error("Error during OpenID cache maintenance: {}", e.what());
+					}
+				});
+			}
+
 			// Closing abandoned parallel write handles performs network I/O against the
 			// iRODS server, so it is done on the background thread pool rather than on
 			// the HTTP request threads.
@@ -1156,6 +1182,15 @@ auto main(int _argc, char* _argv[]) -> int
 			}
 
 			// Initialize User Mapping plugin
+			// Prime the JWKS cache so that the first request does not pay for the fetch
+			// and so that misconfiguration is visible at startup. Failure is not fatal; the
+			// cache is refreshed lazily and periodically.
+			if (oi_config.at("access_token_validation_method").get_ref<const std::string&>() == "local_validation") {
+				if (!irods::http::openid::refresh_jwks()) {
+					logging::warn("Could not fetch JWKS from OpenID Provider at startup. Will retry on demand.");
+				}
+			}
+
 			if (!load_user_mapping_plugin(oi_config.at("user_mapping"))) {
 				logging::error("Plugin failed to load, server not starting.");
 				return 1;

@@ -9,11 +9,25 @@
 #include <boost/beast/http/string_body.hpp>
 #include <boost/url/url_view.hpp>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
 namespace irods::http::openid
 {
+	/// Fetches the JWKS from the OpenID Provider and replaces the cached copy.
+	///
+	/// This function performs network I/O and must not be called on an HTTP request thread.
+	///
+	/// \returns \p true if the cache was updated, \p false otherwise.
+	auto refresh_jwks() -> bool;
+
+	/// Performs periodic maintenance of the OpenID caches: removes expired introspection
+	/// results and refreshes the JWKS if it is older than the configured refresh interval.
+	///
+	/// This function may perform network I/O and must not be called on an HTTP request thread.
+	auto periodic_maintenance() -> void;
+
 	auto create_oidc_request(boost::urls::url_view _url)
 		-> boost::beast::http::request<boost::beast::http::string_body>;
 
