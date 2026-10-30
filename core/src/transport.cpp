@@ -2,12 +2,16 @@
 
 #include "irods/private/http_api/globals.hpp"
 
+#include <boost/asio/ssl/host_name_verification.hpp>
+
 #include <stdexcept>
+#include <string>
 
 namespace irods::http
 {
 	transport::transport(boost::asio::io_context& _ctx)
 		: io_ctx_{_ctx}
+		, did_connect_{false}
 	{
 	}
 
@@ -54,6 +58,7 @@ namespace irods::http
 		-> boost::asio::ip::tcp::resolver::results_type
 	{
 		set_sni_hostname(_host);
+		set_hostname_verification(_host);
 		return transport::resolve(_host, _port);
 	}
 
@@ -85,11 +90,25 @@ namespace irods::http
 
 	auto tls_transport::set_sni_hostname(std::string_view _host) -> void
 	{
-		// Set SNI Hostname (many hosts need this to handshake successfully)
-		if (!SSL_set_tlsext_host_name(stream_.native_handle(), _host.data())) {
+		// Set SNI Hostname (many hosts need this to handshake successfully).
+		// The string_view is not guaranteed to be null-terminated, so copy it.
+		const std::string host{_host};
+		if (!SSL_set_tlsext_host_name(stream_.native_handle(), host.c_str())) {
 			boost::beast::error_code ec{static_cast<int>(::ERR_get_error()), boost::asio::error::get_ssl_category()};
 			throw boost::beast::system_error{ec};
 		}
+	}
+
+	auto tls_transport::set_hostname_verification(std::string_view _host) -> void
+	{
+		// Boost.Asio does not verify that the certificate presented by the peer
+		// was issued for the host being connected to. Without this, any certificate
+		// that chains to a trusted CA is accepted, which allows an on-path attacker
+		// holding a certificate for an unrelated domain to impersonate the OpenID
+		// Provider. The verify mode is set explicitly on the stream as well so that
+		// the check cannot be silently disabled by a context without verify_peer.
+		stream_.set_verify_mode(boost::asio::ssl::verify_peer);
+		stream_.set_verify_callback(boost::asio::ssl::host_name_verification{std::string{_host}});
 	}
 
 	plain_transport::plain_transport(boost::asio::io_context& _ctx)

@@ -54,6 +54,7 @@ namespace irods::http
 		auto do_read() -> boost::beast::http::response<boost::beast::http::string_body> override;
 		auto disconnect() -> void;
 		auto set_sni_hostname(std::string_view _host) -> void;
+		auto set_hostname_verification(std::string_view _host) -> void;
 
 		boost::beast::ssl_stream<boost::beast::tcp_stream> stream_;
 	}; // class tls_transport

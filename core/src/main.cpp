@@ -885,6 +885,30 @@ auto load_oidc_configuration(const json& _config, json& _oi_config, json& _endpo
 			return false;
 		}
 
+		// OpenID Connect Discovery 1.0, section 4.3: the issuer value returned MUST be
+		// identical to the issuer URL that was used to retrieve the configuration. This
+		// protects against a provider (or an attacker able to influence the discovery
+		// response) that returns metadata for a different issuer. A single trailing
+		// slash is tolerated to accommodate common configuration differences.
+		{
+			const auto strip_trailing_slash = [](std::string_view _s) {
+				if (!_s.empty() && _s.back() == '/') {
+					_s.remove_suffix(1);
+				}
+				return _s;
+			};
+
+			const auto& issuer{_endpoint_config.at("issuer").get_ref<const std::string&>()};
+
+			if (strip_trailing_slash(issuer) != strip_trailing_slash(provider)) {
+				logging::error(
+					"OpenID Provider issuer [{}] does not match configured provider_url [{}]. Refusing to continue.",
+					issuer,
+					provider);
+				return false;
+			}
+		}
+
 		irods::http::globals::set_oidc_endpoint_configuration(_endpoint_config);
 	}
 	catch (const json::out_of_range& e) {
