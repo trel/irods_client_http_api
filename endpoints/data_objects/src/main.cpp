@@ -1176,6 +1176,23 @@ namespace
 								http::status::internal_server_error,
 								json{{"irods_response", {{"status_code", ec}}}}.dump()));
 						}
+
+						// The ticket was enabled on the pooled connection used for the stat above.
+						// It must be enabled on the dedicated connection too, otherwise ticket-based
+						// reads larger than the read buffer fail.
+						if (const auto iter = _args.find("ticket"); iter != std::end(_args)) {
+							if (const auto ticket_ec = irods::enable_ticket(dedicated_conn, iter->second); ticket_ec < 0) {
+								logging::error(
+									*_sess_ptr, "{}: Could not enable ticket on dedicated read connection.", fn);
+								return _sess_ptr->send(irods::http::fail(
+									res,
+									http::status::internal_server_error,
+									json{{"irods_response",
+								          {{"status_code", ticket_ec},
+								           {"status_message", "Error enabling ticket on connection."}}}}
+										.dump()));
+							}
+						}
 					}
 
 					logging::trace(
