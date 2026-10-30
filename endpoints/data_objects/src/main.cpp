@@ -2539,7 +2539,7 @@ namespace
 					}
 
 					const auto size_iter = _args.find("size");
-					if (lpath_iter == std::end(_args)) {
+					if (size_iter == std::end(_args)) {
 						logging::error(*_sess_ptr, "{}: Missing [size] parameter.", fn);
 						return _sess_ptr->send(irods::http::fail(res, http::status::bad_request));
 					}

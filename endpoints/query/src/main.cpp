@@ -452,7 +452,7 @@ namespace
 					}
 
 					const auto sql_iter = _args.find("sql");
-					if (name_iter == std::end(_args)) {
+					if (sql_iter == std::end(_args)) {
 						logging::error(*_sess_ptr, "{}: Missing [sql] parameter.", fn);
 						return _sess_ptr->send(irods::http::fail(http::status::bad_request));
 					}

@@ -219,7 +219,7 @@ namespace
 					}
 
 					const auto max_bytes_iter = _args.find("maximum-bytes");
-					if (group_iter == std::end(_args)) {
+					if (max_bytes_iter == std::end(_args)) {
 						logging::error(*_sess_ptr, "{}: Missing [maximum-bytes] parameter.", fn);
 						return _sess_ptr->send(irods::http::fail(res, http::status::bad_request));
 					}

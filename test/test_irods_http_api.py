@@ -3537,6 +3537,17 @@ class test_data_objects_endpoint(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()['irods_response']['status_code'], irods_error_codes.OBJ_PATH_DOES_NOT_EXIST)
 
+    def test_truncate_operation_returns_http_status_code_400_when_size_parameter_is_missing(self):
+        headers = {'Authorization': 'Bearer ' + self.rodsuser_bearer_token}
+        data_object = f'/{self.zone_name}/home/{self.rodsuser_username}/truncate_missing_size.txt'
+
+        r = requests.post(self.url_endpoint, headers=headers, data={
+            'op': 'truncate',
+            'lpath': data_object
+        })
+        self.logger.debug(r.content)
+        self.assertEqual(r.status_code, 400)
+
     def test_truncating_a_replica_using_incompatible_parameters(self):
         rodsuser_headers = {'Authorization': f'Bearer {self.rodsuser_bearer_token}'}
         data_object = f'/{self.zone_name}/home/{self.rodsuser_username}/truncating_using_incompatible_params.txt'
@@ -4297,6 +4308,15 @@ class test_query_endpoint(unittest.TestCase):
         self.assertEqual(result['irods_response']['status_code'], 0)
         self.assertGreater(len(result['rows']), 0)
 
+    def test_add_specific_query_returns_http_status_code_400_when_sql_parameter_is_missing(self):
+        headers = {'Authorization': 'Bearer ' + self.rodsadmin_bearer_token}
+        r = requests.post(self.url_endpoint, headers=headers, data={
+            'op': 'add_specific_query',
+            'name': 'http_api_missing_sql_parameter'
+        })
+        self.logger.debug(r.content)
+        self.assertEqual(r.status_code, 400)
+
     def test_genquery1_no_distinct_option(self):
         rodsadmin_headers = {'Authorization': 'Bearer ' + self.rodsadmin_bearer_token}
         rodsuser_headers = {'Authorization': 'Bearer ' + self.rodsuser_bearer_token}
@@ -4805,6 +4825,15 @@ class test_physical_quotas_endpoint(unittest.TestCase):
 
     def setUp(self):
         self.assertFalse(self._class_init_error, 'Class initialization failed. Cannot continue.')
+
+    def test_set_group_quota_returns_http_status_code_400_when_maximum_bytes_parameter_is_missing(self):
+        headers = {'Authorization': f'Bearer {self.rodsadmin_bearer_token}'}
+        r = requests.post(self.url_endpoint, headers=headers, data={
+            'op': 'set_group_quota',
+            'group': 'public'
+        })
+        self.logger.debug(r.content)
+        self.assertEqual(r.status_code, 400)
 
     def test_setting_a_group_quota_for_a_specific_resource(self):
         if not config.test_config.get('run_physical_quota_tests', False):
