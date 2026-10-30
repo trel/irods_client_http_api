@@ -65,6 +65,16 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
+# Hardening options appropriate for a network-facing service. These are independent of
+# whatever defaults the toolchain applies on its own.
+add_compile_options(-fstack-protector-strong)
+add_link_options(-Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack)
+
+# Position independent executables enable ASLR for the main binary.
+include(CheckPIESupported)
+check_pie_supported(LANGUAGES CXX)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 if (IRODS_VERSION VERSION_GREATER_EQUAL 4.90.0)
   # TODO(irods/irods#8580): Remove once library_features.h provides macros to detect the new functions.
   # iRODS 5 deprecates the clientLogin-family of functions and introduces new support functions for
@@ -126,6 +136,15 @@ if (IRODS_ENABLE_ADDRESS_SANITIZER OR IRODS_ENABLE_UNDEFINED_BEHAVIOR_SANITIZER)
     -O1)
 else()
   set(CMAKE_EXE_LINKER_FLAGS_INIT "${CMAKE_EXE_LINKER_FLAGS_INIT} -Wl,-z,defs")
+endif()
+
+# _FORTIFY_SOURCE only takes effect at -O1 or higher and glibc emits a warning (fatal with
+# -Werror) when it is defined without optimization, so apply it to optimized builds only.
+# It is also left off when a sanitizer is enabled because it can mask sanitizer findings.
+if (NOT IRODS_ENABLE_ADDRESS_SANITIZER AND NOT IRODS_ENABLE_UNDEFINED_BEHAVIOR_SANITIZER)
+  add_compile_definitions(
+    $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:_FORTIFY_SOURCE=2>
+  )
 endif()
 
 set(IRODS_HTTP_PROJECT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
