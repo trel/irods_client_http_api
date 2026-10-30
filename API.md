@@ -1033,11 +1033,17 @@ If there was an error, expect an HTTP status code in either the 4XX or 5XX range
 
 If the number of streams specified by `stream-count` cannot be reserved, the HTTP API will return a HTTP status code of 503 (Service Unavailable).
 
+A parallel-write-handle is bound to the user that created it. Requests that present the handle under a different identity are rejected as if the handle did not exist.
+
+Handles that remain idle (no writes in progress and no activity) for longer than `parallel_write_handle_idle_timeout_in_seconds` are closed and released automatically by the server.
+
 ### parallel_write_shutdown
 
 Instructs the server to shutdown and release any resources used for parallel write operations.
 
-This operation MUST be called to complete the parallel write operation. Failing to call this operation will result in intermediate replicas and the server leaking memory.
+This operation MUST be called to complete the parallel write operation. Failing to call this operation will leave intermediate replicas in place until the server's idle timeout for parallel write handles expires.
+
+If a write is still in progress on any stream associated with the handle, the HTTP API will return a HTTP status code of 409 (Conflict). The client must wait for all outstanding write operations to complete before retrying.
 
 #### Request
 

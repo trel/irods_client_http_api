@@ -456,6 +456,10 @@ constexpr auto default_jsonschema() -> std::string_view
                     "type": "integer",
                     "minimum": 1
                 },
+                "parallel_write_handle_idle_timeout_in_seconds": {
+                    "type": "integer",
+                    "minimum": 1
+                },
                 "max_number_of_bytes_per_read_operation": {
                     "type": "integer",
                     "minimum": 1
@@ -571,6 +575,7 @@ auto print_configuration_template() -> void
 
         "max_number_of_parallel_write_streams": 15,
         "max_number_of_streams_per_parallel_write_handle": 3,
+        "parallel_write_handle_idle_timeout_in_seconds": 3600,
 
         "max_number_of_bytes_per_read_operation": 1048576,
         "max_number_of_bytes_per_write_operation": 1048576,
@@ -957,11 +962,16 @@ class process_stash_eviction_manager
 {
 	net::steady_timer timer_;
 	std::chrono::seconds interval_;
+	std::chrono::seconds parallel_write_handle_idle_timeout_;
 
   public:
-	process_stash_eviction_manager(net::io_context& _io, std::chrono::seconds _eviction_check_interval)
+	process_stash_eviction_manager(
+		net::io_context& _io,
+		std::chrono::seconds _eviction_check_interval,
+		std::chrono::seconds _parallel_write_handle_idle_timeout)
 		: timer_{_io}
 		, interval_{_eviction_check_interval}
+		, parallel_write_handle_idle_timeout_{_parallel_write_handle_idle_timeout}
 	{
 		evict();
 	} // constructor
@@ -996,6 +1006,18 @@ class process_stash_eviction_manager
 				}
 
 				return erase_value;
+			});
+
+			// Closing abandoned parallel write handles performs network I/O against the
+			// iRODS server, so it is done on the background thread pool rather than on
+			// the HTTP request threads.
+			irods::http::globals::background_task([timeout = parallel_write_handle_idle_timeout_] {
+				try {
+					irods::http::handler::evict_idle_parallel_write_handles(timeout);
+				}
+				catch (const std::exception& e) {
+					logging::error("Error while evicting idle parallel write handles: {}", e.what());
+				}
 			});
 
 			evict();
@@ -1207,7 +1229,12 @@ auto main(int _argc, char* _argv[]) -> int
 		// Launch eviction check for expired bearer tokens.
 		const auto eviction_check_interval =
 			http_server_config.at(json::json_pointer{"/authentication/eviction_check_interval_in_seconds"}).get<int>();
-		process_stash_eviction_manager eviction_mgr{ioc, std::chrono::seconds{eviction_check_interval}};
+		const auto parallel_write_handle_idle_timeout =
+			config.at("irods_client").value("parallel_write_handle_idle_timeout_in_seconds", 3600);
+		process_stash_eviction_manager eviction_mgr{
+			ioc,
+			std::chrono::seconds{eviction_check_interval},
+			std::chrono::seconds{parallel_write_handle_idle_timeout}};
 
 		logging::info("Server is ready.");
 		ioc.run();

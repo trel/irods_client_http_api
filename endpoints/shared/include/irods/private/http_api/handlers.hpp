@@ -3,6 +3,8 @@
 
 #include "irods/private/http_api/common.hpp"
 
+#include <chrono>
+
 #ifndef IRODS_HTTP_API_ENDPOINT_ENTRY_FUNCTION_SIGNATURE
 // Enables all endpoint function signatures for declarations and definitions to be
 // updated from one location.
@@ -37,6 +39,11 @@ namespace irods::http::handler
 	IRODS_HTTP_API_ENDPOINT_ENTRY_FUNCTION_SIGNATURE(users_groups);
 
 	IRODS_HTTP_API_ENDPOINT_ENTRY_FUNCTION_SIGNATURE(zones);
+
+	// Closes and removes parallel write handles that have had no activity for at
+	// least _idle_timeout. Handles with writes in progress are never evicted.
+	// Implemented by the data_objects endpoint.
+	auto evict_idle_parallel_write_handles(std::chrono::seconds _idle_timeout) -> void;
 } // namespace irods::http::handler
 
 #endif // IRODS_HTTP_API_HANDLERS_HPP

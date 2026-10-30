@@ -468,6 +468,13 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
         // single parallel write handle.
         "max_number_of_streams_per_parallel_write_handle": 3,
 
+        // The number of seconds a parallel write handle may remain idle (i.e.
+        // no writes in progress and no recent activity) before the HTTP API
+        // closes its streams and releases the handle. This protects the server
+        // from clients that never invoke parallel_write_shutdown. Optional.
+        // Defaults to 3600 if not set.
+        "parallel_write_handle_idle_timeout_in_seconds": 3600,
+
         // The maximum number of bytes that can be read from a data object
         // during a single read operation.
         "max_number_of_bytes_per_read_operation": 1048576,

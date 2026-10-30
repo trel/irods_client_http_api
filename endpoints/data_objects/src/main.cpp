@@ -56,6 +56,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <span>
@@ -171,16 +172,40 @@ namespace
 			return in_use_.load();
 		} // is_in_use
 
+		// Atomically marks the stream as in use. Returns false if the stream was
+		// already in use by another request.
+		auto try_acquire() noexcept -> bool
+		{
+			bool expected = false;
+			if (in_use_.compare_exchange_strong(expected, true)) {
+				touch();
+				return true;
+			}
+			return false;
+		} // try_acquire
+
 		auto in_use(bool _value) noexcept -> void
 		{
 			in_use_.store(_value);
+			touch();
 		} // in_use
+
+		auto touch() noexcept -> void
+		{
+			last_used_.store(std::chrono::steady_clock::now());
+		} // touch
+
+		auto last_used() const noexcept -> std::chrono::steady_clock::time_point
+		{
+			return last_used_.load();
+		} // last_used
 
 	  private:
 		irods::experimental::client_connection conn_{irods::experimental::defer_connection};
 		std::unique_ptr<irods::experimental::io::client::native_transport> tp_;
 		irods::experimental::io::odstream stream_;
 		std::atomic<bool> in_use_{false};
+		std::atomic<std::chrono::steady_clock::time_point> last_used_{std::chrono::steady_clock::now()};
 	}; // class parallel_write_stream
 
 	struct parallel_write_context
@@ -188,23 +213,59 @@ namespace
 		// NOLINTBEGIN(misc-non-private-member-variables-in-classes)
 		std::vector<std::shared_ptr<parallel_write_stream>> streams;
 		std::unique_ptr<std::mutex> mtx;
+
+		// The iRODS username of the client that created the handle. Only this
+		// client is allowed to write through or shut down the handle.
+		std::string owner;
 		// NOLINTEND(misc-non-private-member-variables-in-classes)
 
-		auto find_available_parallel_write_stream() -> parallel_write_stream*
+		// Returns an available stream marked as in use, or nullptr if all streams
+		// are busy. The returned shared_ptr keeps the stream alive for the duration
+		// of the write even if the handle is shut down concurrently.
+		auto find_available_parallel_write_stream() -> std::shared_ptr<parallel_write_stream>
 		{
 			std::scoped_lock lk{*mtx};
 
-			auto iter = std::find_if(
-				std::begin(streams), std::end(streams), [](auto& _stream) { return !_stream->is_in_use(); });
-
-			if (iter == std::end(streams)) {
-				return nullptr;
+			for (auto& stream : streams) {
+				if (stream->try_acquire()) {
+					return stream;
+				}
 			}
 
-			(*iter)->in_use(true);
-
-			return (*iter).get();
+			return nullptr;
 		} // find_available_parallel_write_stream
+
+		// Returns the stream at the requested index marked as in use, or nullptr if
+		// that stream is busy. Throws std::out_of_range if the index is invalid.
+		auto acquire_parallel_write_stream(std::size_t _index) -> std::shared_ptr<parallel_write_stream>
+		{
+			std::scoped_lock lk{*mtx};
+
+			auto& stream = streams.at(_index);
+
+			if (stream->try_acquire()) {
+				return stream;
+			}
+
+			return nullptr;
+		} // acquire_parallel_write_stream
+
+		auto is_in_use() const -> bool
+		{
+			return std::any_of(
+				std::begin(streams), std::end(streams), [](const auto& _stream) { return _stream->is_in_use(); });
+		} // is_in_use
+
+		auto last_used() const -> std::chrono::steady_clock::time_point
+		{
+			auto latest = std::chrono::steady_clock::time_point::min();
+
+			for (const auto& stream : streams) {
+				latest = std::max(latest, stream->last_used());
+			}
+
+			return latest;
+		} // last_used
 	}; // struct parallel_write_context
 
 	// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
@@ -212,6 +273,111 @@ namespace
 	std::unordered_map<std::string, parallel_write_context> g_parallel_write_contexts;
 	std::atomic<int> g_active_parallel_write_streams;
 	// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
+
+	// Closes the streams associated with a parallel write handle. Secondary streams
+	// are closed first without updating the catalog. The primary stream is closed
+	// last so that the catalog is updated and policy (e.g. replication) is triggered
+	// exactly once. The global stream counter is adjusted for every stream regardless
+	// of whether closing succeeds.
+	//
+	// The caller must have already removed the context from g_parallel_write_contexts
+	// and must not hold g_pwc_mtx, because closing streams performs network I/O.
+	auto close_parallel_write_streams(std::vector<std::shared_ptr<parallel_write_stream>>& _streams) -> void
+	{
+		irods::at_scope_exit release_stream_slots{
+			[count = static_cast<int>(_streams.size())] { g_active_parallel_write_streams -= count; }};
+
+		if (_streams.empty()) {
+			return;
+		}
+
+		io::on_close_success close_input{};
+		close_input.update_size = false;
+		close_input.update_status = false;
+		close_input.compute_checksum = false;
+		close_input.send_notifications = false;
+		close_input.preserve_replica_state_table = false;
+
+		// Ignore the first stream. It must be closed last so that replication resources
+		// are triggered correctly.
+		const auto end = std::prev(std::rend(_streams));
+
+		for (auto iter = std::rbegin(_streams); iter != end; ++iter) {
+			(*iter)->stream().close(&close_input);
+		}
+
+		// Allow the first stream to update the catalog.
+		_streams.front()->stream().close();
+	} // close_parallel_write_streams
+
+	// Looks up a parallel write handle on behalf of a client and marks one of its
+	// streams as in use. Returns the acquired stream, or nullptr after sending an
+	// appropriate error response to the client.
+	//
+	// The lookup and the acquisition happen under the shared lock so that a
+	// concurrent shutdown (which takes the exclusive lock and checks for in-use
+	// streams) can never remove a handle between the two steps.
+	auto acquire_parallel_write_stream_for_client(
+		irods::http::session_pointer_type& _sess_ptr,
+		http::response<http::string_body>& _res,
+		const char* _fn,
+		const std::string& _client_username,
+		std::string_view _handle,
+		std::optional<std::string_view> _stream_index) -> std::shared_ptr<parallel_write_stream>
+	{
+		const std::shared_lock lk{g_pwc_mtx};
+
+		const auto iter = g_parallel_write_contexts.find(std::string{_handle});
+		if (iter == std::end(g_parallel_write_contexts)) {
+			logging::error(*_sess_ptr, "{}: Invalid handle for parallel write.", _fn);
+			_sess_ptr->send(irods::http::fail(_res, http::status::bad_request));
+			return nullptr;
+		}
+
+		if (iter->second.owner != _client_username) {
+			// Do not reveal that the handle exists to clients that do not own it.
+			logging::warn(
+				*_sess_ptr,
+				"{}: Client [{}] attempted to use a parallel write handle owned by another client.",
+				_fn,
+				_client_username);
+			_sess_ptr->send(irods::http::fail(_res, http::status::bad_request));
+			return nullptr;
+		}
+
+		std::shared_ptr<parallel_write_stream> pw_stream;
+
+		if (_stream_index) {
+			logging::debug(*_sess_ptr, "{}: Client selected [{}] for [stream-index] parameter.", _fn, *_stream_index);
+
+			try {
+				const auto sindex = std::stoi(std::string{*_stream_index});
+				if (sindex < 0) {
+					throw std::out_of_range{"stream-index is negative"};
+				}
+				pw_stream = iter->second.acquire_parallel_write_stream(static_cast<std::size_t>(sindex));
+			}
+			catch (const std::exception& e) {
+				logging::error(*_sess_ptr, "{}: Invalid argument for [stream-index] parameter.", _fn);
+				_sess_ptr->send(irods::http::fail(_res, http::status::bad_request));
+				return nullptr;
+			}
+		}
+		else {
+			pw_stream = iter->second.find_available_parallel_write_stream();
+		}
+
+		if (!pw_stream) {
+			logging::error(
+				*_sess_ptr,
+				"{}: Parallel write streams are busy. Client must wait for one to become available.",
+				_fn);
+			_sess_ptr->send(irods::http::fail(_res, http::status::too_many_requests));
+			return nullptr;
+		}
+
+		return pw_stream;
+	} // acquire_parallel_write_stream_for_client
 
 	//
 	// Handler function prototypes
@@ -286,6 +452,45 @@ namespace
 
 namespace irods::http::handler
 {
+	auto evict_idle_parallel_write_handles(std::chrono::seconds _idle_timeout) -> void
+	{
+		std::vector<std::pair<std::string, std::vector<std::shared_ptr<parallel_write_stream>>>> expired;
+
+		{
+			const std::scoped_lock lk{g_pwc_mtx};
+			const auto now = std::chrono::steady_clock::now();
+
+			for (auto iter = std::begin(g_parallel_write_contexts); iter != std::end(g_parallel_write_contexts);) {
+				auto& ctx = iter->second;
+
+				if (!ctx.is_in_use() && now - ctx.last_used() >= _idle_timeout) {
+					expired.emplace_back(iter->first, std::move(ctx.streams));
+					iter = g_parallel_write_contexts.erase(iter);
+				}
+				else {
+					++iter;
+				}
+			}
+		}
+
+		for (auto& [handle, streams] : expired) {
+			logging::warn(
+				"Closing parallel write handle that has been idle for at least {} seconds. Streams: [{}]",
+				_idle_timeout.count(),
+				streams.size());
+
+			try {
+				close_parallel_write_streams(streams);
+			}
+			catch (const irods::exception& e) {
+				logging::error("Error while closing idle parallel write handle: {}", e.client_display_what());
+			}
+			catch (const std::exception& e) {
+				logging::error("Error while closing idle parallel write handle: {}", e.what());
+			}
+		}
+	} // evict_idle_parallel_write_handles
+
 	// NOLINTNEXTLINE(performance-unnecessary-value-param)
 	IRODS_HTTP_API_ENDPOINT_ENTRY_FUNCTION_SIGNATURE(data_objects)
 	{
@@ -1067,62 +1272,31 @@ namespace
 				std::unique_ptr<at_scope_exit_type> mark_pw_stream_as_usable;
 
 				if (parallel_write_handle_iter != std::end(_args)) {
-					logging::debug(
-						*_sess_ptr,
-						"{}: (write) Parallel Write Handle = [{}].",
-						fn,
-						parallel_write_handle_iter->second);
+					std::optional<std::string_view> stream_index;
+					if (const auto iter = _args.find("stream-index"); iter != std::end(_args)) {
+						stream_index = iter->second;
+					}
 
-					decltype(g_parallel_write_contexts)::iterator iter;
+					auto pw_stream = acquire_parallel_write_stream_for_client(
+						_sess_ptr, res, fn, client_info.username, parallel_write_handle_iter->second, stream_index);
 
-					{
-						const std::shared_lock lk{g_pwc_mtx};
-
-						iter = g_parallel_write_contexts.find(parallel_write_handle_iter->second);
-						if (iter == std::end(g_parallel_write_contexts)) {
-							logging::error(*_sess_ptr, "{}: Invalid handle for parallel write.", fn);
-							return _sess_ptr->send(irods::http::fail(res, http::status::bad_request));
-						}
+					if (!pw_stream) {
+						// An error response has already been sent.
+						return;
 					}
 
 					//
-					// We've found a matching handle!
+					// We've found a matching handle and acquired a stream!
 					//
 
 					is_parallel_write = true;
 
-					if (const auto stream_index_iter = _args.find("stream-index"); stream_index_iter != std::end(_args))
-					{
-						logging::debug(
-							*_sess_ptr,
-							"{}: Client selected [{}] for [stream-index] parameter.",
-							fn,
-							stream_index_iter->second);
+					// The shared_ptr is captured so that the stream outlives any concurrent
+					// shutdown or eviction of the handle for the duration of this write.
+					mark_pw_stream_as_usable =
+						std::make_unique<at_scope_exit_type>([pw_stream] { pw_stream->in_use(false); });
 
-						try {
-							const auto sindex = std::stoi(stream_index_iter->second);
-							out_ptr = &iter->second.streams.at(sindex)->stream();
-						}
-						catch (const std::exception& e) {
-							logging::error(*_sess_ptr, "{}: Invalid argument for [stream-index] parameter.", fn);
-							return _sess_ptr->send(irods::http::fail(res, http::status::bad_request));
-						}
-					}
-					else {
-						auto* pw_stream = iter->second.find_available_parallel_write_stream();
-						if (!pw_stream) {
-							logging::error(
-								*_sess_ptr,
-								"{}: Parallel write streams are busy. Client must wait for one to become available.",
-								fn);
-							return _sess_ptr->send(irods::http::fail(res, http::status::too_many_requests));
-						}
-
-						mark_pw_stream_as_usable =
-							std::make_unique<at_scope_exit_type>([pw_stream] { pw_stream->in_use(false); });
-
-						out_ptr = &pw_stream->stream();
-					}
+					out_ptr = &pw_stream->stream();
 
 					logging::debug(
 						*_sess_ptr,
@@ -1387,21 +1561,37 @@ namespace
 						return _sess_ptr->send(std::move(res));
 					}
 
-					if (const auto active = g_active_parallel_write_streams.load();
-					    active + stream_count >
-					    config.at(json::json_pointer{"/irods_client/max_number_of_parallel_write_streams"}).get<int>())
-					{
-						logging::error(
-							*_sess_ptr,
-							"{}: Argument for [stream-count] parameter would exceed maximum number of parallel streams "
-							"allowed by system: stream-count=[{}], active=[{}]",
-							fn,
-							stream_count,
-							active);
-						res.result(http::status::service_unavailable);
-						res.prepare_payload();
-						return _sess_ptr->send(std::move(res));
+				}
+
+				// Reserve capacity for the requested streams atomically. Checking and then
+				// incrementing the counter separately allowed concurrent requests to exceed
+				// the configured maximum. The reservation is released if the handle is not
+				// successfully registered.
+				static const auto max_streams =
+					irods::http::globals::configuration()
+						.at(json::json_pointer{"/irods_client/max_number_of_parallel_write_streams"})
+						.get<int>();
+
+				bool reservation_committed = false;
+				irods::at_scope_exit release_reservation{[&reservation_committed, stream_count] {
+					if (!reservation_committed) {
+						g_active_parallel_write_streams -= stream_count;
 					}
+				}};
+
+				if (const auto active = g_active_parallel_write_streams.fetch_add(stream_count);
+				    active + stream_count > max_streams)
+				{
+					logging::error(
+						*_sess_ptr,
+						"{}: Argument for [stream-count] parameter would exceed maximum number of parallel streams "
+						"allowed by system: stream-count=[{}], active=[{}]",
+						fn,
+						stream_count,
+						active);
+					res.result(http::status::service_unavailable);
+					res.prepare_payload();
+					return _sess_ptr->send(std::move(res));
 				}
 
 				namespace io = irods::experimental::io;
@@ -1448,7 +1638,6 @@ namespace
 					// Open the primary stream.
 					pw_streams.emplace_back(std::make_shared<parallel_write_stream>(
 						client_info.username, lpath_iter->second, resource, replica_number, openmode, ticket));
-					g_active_parallel_write_streams += 1;
 
 					auto& first_stream = pw_streams.front()->stream();
 					logging::debug(
@@ -1471,7 +1660,6 @@ namespace
 							openmode,
 							ticket,
 							&pw_streams.front()->stream()));
-						g_active_parallel_write_streams += 1;
 					}
 				}
 				catch (const irods::exception& e) {
@@ -1488,17 +1676,23 @@ namespace
 					return _sess_ptr->send(std::move(res));
 				}
 
+				// Fully construct the context before publishing it. Previously the context
+				// was inserted empty and populated after the lock was released, which allowed
+				// a concurrent write to observe a context with no streams and a null mutex.
+				parallel_write_context pw_context;
+				pw_context.streams = std::move(pw_streams);
+				pw_context.mtx = std::make_unique<std::mutex>();
+				pw_context.owner = client_info.username;
+
 				std::string transfer_handle;
-				decltype(g_parallel_write_contexts)::iterator pwc_iter;
 
 				{
 					const std::scoped_lock lk{g_pwc_mtx};
 
 					transfer_handle = irods::generate_uuid(g_parallel_write_contexts);
-					logging::debug(*_sess_ptr, "{}: (init) Parallel Write Handle = [{}].", fn, transfer_handle);
 
 					auto [iter, insertion_result] =
-						g_parallel_write_contexts.emplace(transfer_handle, parallel_write_context{});
+						g_parallel_write_contexts.emplace(transfer_handle, std::move(pw_context));
 					if (!insertion_result) {
 						logging::error(
 							*_sess_ptr,
@@ -1509,13 +1703,9 @@ namespace
 						res.prepare_payload();
 						return _sess_ptr->send(std::move(res));
 					}
-
-					pwc_iter = iter;
 				}
 
-				auto& pw_context = pwc_iter->second;
-				pw_context.streams = std::move(pw_streams);
-				pw_context.mtx = std::make_unique<std::mutex>();
+				reservation_committed = true;
 
 				// clang-format off
 				res.body() = json{
@@ -1581,45 +1771,52 @@ namespace
 					return _sess_ptr->send(irods::http::fail(http::status::bad_request));
 				}
 
-				logging::debug(*_sess_ptr, "{}: Parallel write handle = [{}]", fn, parallel_write_handle_iter->second);
+				std::vector<std::shared_ptr<parallel_write_stream>> streams;
 
 				{
 					const std::scoped_lock lk{g_pwc_mtx};
 
 					const auto pw_iter = g_parallel_write_contexts.find(parallel_write_handle_iter->second);
 					if (pw_iter != std::end(g_parallel_write_contexts)) {
-						logging::trace(
-							*_sess_ptr, "{}: Closing secondary output streams. Skipping catalog update.", fn);
-
-						// Ignore the first stream. It must be closed last so that replication resources
-						// are triggered correctly.
-						auto end = std::prev(std::rend(pw_iter->second.streams));
-
-						io::on_close_success close_input{};
-						close_input.update_size = false;
-						close_input.update_status = false;
-						close_input.compute_checksum = false;
-						close_input.send_notifications = false;
-						close_input.preserve_replica_state_table = false;
-
-						for (auto iter = std::rbegin(pw_iter->second.streams); iter != end; ++iter) {
-							(*iter)->stream().close(&close_input);
-							g_active_parallel_write_streams -= 1;
+						if (pw_iter->second.owner != client_info.username) {
+							// Do not reveal that the handle exists to clients that do not own it.
+							// Fall through and report success as if the handle did not exist.
+							logging::warn(
+								*_sess_ptr,
+								"{}: Client [{}] attempted to shut down a parallel write handle owned by another "
+								"client.",
+								fn,
+								client_info.username);
 						}
-
-						// Allow the first stream to update the catalog.
-						logging::trace(
-							*_sess_ptr, "{}: Closing primary output stream and updating catalog information.", fn);
-						pw_iter->second.streams.front()->stream().close();
-						g_active_parallel_write_streams -= 1;
-
-						logging::trace(
-							*_sess_ptr,
-							"{}: Removing parallel write handle [{}].",
-							fn,
-							parallel_write_handle_iter->second);
-						g_parallel_write_contexts.erase(pw_iter);
+						else if (pw_iter->second.is_in_use()) {
+							// Closing a stream while a write is in progress on it would race with
+							// that write. The client must wait for outstanding writes to finish.
+							logging::error(
+								*_sess_ptr,
+								"{}: Parallel write handle has writes in progress. Client must wait for them to "
+								"complete.",
+								fn);
+							res.result(http::status::conflict);
+							res.body() = json{{"irods_response",
+							                   {{"status_code", SYS_INTERNAL_ERR},
+							                    {"status_message", "Parallel write handle has writes in progress."}}}}
+							                 .dump();
+							res.prepare_payload();
+							return _sess_ptr->send(std::move(res));
+						}
+						else {
+							logging::trace(*_sess_ptr, "{}: Removing parallel write handle.", fn);
+							streams = std::move(pw_iter->second.streams);
+							g_parallel_write_contexts.erase(pw_iter);
+						}
 					}
+				}
+
+				// The handle is no longer reachable by other requests, so the streams can
+				// be closed without holding the global lock.
+				if (!streams.empty()) {
+					logging::trace(*_sess_ptr, "{}: Closing output streams and updating catalog information.", fn);
+					close_parallel_write_streams(streams);
 				}
 
 				res.body() = json{{"irods_response", {{"status_code", 0}}}}.dump();
@@ -3266,63 +3463,36 @@ namespace irods::http::endpoint_operation
 			std::unique_ptr<at_scope_exit_type> mark_pw_stream_as_usable;
 
 			if (parallel_write_handle_iter != std::end(headers)) {
-				logging::debug(
-					*_sess_ptr,
-					"{}: (write) Parallel Write Handle = [{}].",
+				std::optional<std::string_view> stream_index;
+				if (const auto iter = headers.find("irods-api-request-stream-index"); iter != std::end(headers)) {
+					stream_index = iter->value();
+				}
+
+				auto pw_stream = acquire_parallel_write_stream_for_client(
+					_sess_ptr,
+					res,
 					__func__,
-					parallel_write_handle_iter->value());
+					client_info.username,
+					parallel_write_handle_iter->value(),
+					stream_index);
 
-				decltype(g_parallel_write_contexts)::iterator iter;
-
-				{
-					const std::shared_lock lk{g_pwc_mtx};
-
-					iter = g_parallel_write_contexts.find(parallel_write_handle_iter->value());
-					if (iter == std::end(g_parallel_write_contexts)) {
-						logging::error(*_sess_ptr, "{}: Invalid handle for parallel write.", __func__);
-						return _sess_ptr->send(irods::http::fail(res, ::http::status::bad_request));
-					}
+				if (!pw_stream) {
+					// An error response has already been sent.
+					return;
 				}
 
 				//
-				// We've found a matching handle!
+				// We've found a matching handle and acquired a stream!
 				//
 
 				is_parallel_write = true;
 
-				if (const auto stream_index_iter = headers.find("irods-api-request-stream-index");
-				    stream_index_iter != std::end(headers))
-				{
-					logging::debug(
-						*_sess_ptr,
-						"{}: Client selected [{}] for [stream-index] parameter.",
-						__func__,
-						stream_index_iter->value());
+				// The shared_ptr is captured so that the stream outlives any concurrent
+				// shutdown or eviction of the handle for the duration of this write.
+				mark_pw_stream_as_usable =
+					std::make_unique<at_scope_exit_type>([pw_stream] { pw_stream->in_use(false); });
 
-					try {
-						const auto sindex = std::stoi(stream_index_iter->value());
-						out_ptr = &iter->second.streams.at(sindex)->stream();
-					}
-					catch (const std::exception& e) {
-						logging::error(*_sess_ptr, "{}: Invalid argument for [stream-index] parameter.", __func__);
-						return _sess_ptr->send(irods::http::fail(res, ::http::status::bad_request));
-					}
-				}
-				else {
-					auto* pw_stream = iter->second.find_available_parallel_write_stream();
-					if (!pw_stream) {
-						logging::error(
-							*_sess_ptr,
-							"{}: Parallel write streams are busy. Client must wait for one to become available.",
-							__func__);
-						return _sess_ptr->send(irods::http::fail(res, ::http::status::too_many_requests));
-					}
-
-					mark_pw_stream_as_usable =
-						std::make_unique<at_scope_exit_type>([pw_stream] { pw_stream->in_use(false); });
-
-					out_ptr = &pw_stream->stream();
-				}
+				out_ptr = &pw_stream->stream();
 
 				logging::debug(
 					*_sess_ptr,
