@@ -6,6 +6,7 @@
 #include "irods/private/http_api/session.hpp"
 #include "irods/private/http_api/version.hpp"
 
+#include <irods/escape_utilities.hpp>
 #include <irods/generalAdmin.h>
 #include <irods/irods_exception.hpp>
 #include <irods/irods_query.hpp>
@@ -113,8 +114,8 @@ namespace
 							"select QUOTA_USER_NAME, QUOTA_USER_ZONE, QUOTA_RESC_NAME, QUOTA_LIMIT, QUOTA_OVER, "
 							"QUOTA_MODIFY_TIME where QUOTA_USER_NAME = '{}' and QUOTA_USER_ZONE = '{}' and "
 							"QUOTA_RESC_ID != '0'",
-							iter->second,
-							local_zone);
+							irods::single_quotes_to_hex(iter->second),
+							irods::single_quotes_to_hex(local_zone));
 						for (auto&& row : irods::query{static_cast<RcComm*>(conn), resource_quota_query}) {
 							resource_quotas.emplace_back(json{
 								{"group", std::move(row[0])},
@@ -127,8 +128,8 @@ namespace
 						const auto global_quotas_query = fmt::format(
 							"select QUOTA_USER_NAME, QUOTA_USER_ZONE, QUOTA_LIMIT, QUOTA_OVER, QUOTA_MODIFY_TIME where "
 							"QUOTA_USER_NAME = '{}' and QUOTA_USER_ZONE = '{}' and QUOTA_RESC_ID = '0'",
-							iter->second,
-							local_zone);
+							irods::single_quotes_to_hex(iter->second),
+							irods::single_quotes_to_hex(local_zone));
 						for (auto&& row : irods::query{static_cast<RcComm*>(conn), global_quotas_query}) {
 							global_quotas.emplace_back(json{
 								{"group", std::move(row[0])},

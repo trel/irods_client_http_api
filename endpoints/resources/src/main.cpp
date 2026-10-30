@@ -8,6 +8,7 @@
 #include "irods/private/http_api/version.hpp"
 
 #include <irods/generalAdmin.h>
+#include <irods/escape_utilities.hpp>
 #include <irods/irods_exception.hpp>
 #include <irods/library_features.h>
 #include <irods/query_builder.hpp>
@@ -572,7 +573,7 @@ namespace
 						"RESC_FREE_SPACE, RESC_FREE_SPACE_TIME, "
 						"RESC_PARENT, RESC_CREATE_TIME, RESC_MODIFY_TIME, RESC_PARENT_CONTEXT "
 						"where RESC_NAME = '{}'",
-						name_iter->second);
+						irods::single_quotes_to_hex(name_iter->second));
 
 					for (auto&& row : irods::experimental::query_builder{}.build<RcComm>(conn, gql)) {
 						exists = true;
@@ -613,7 +614,8 @@ namespace
 					// value set by the admin.
 					std::string status;
 #ifdef IRODS_LIBRARY_FEATURE_RESOURCE_ADMINISTRATION
-					const auto query_str = fmt::format("select RESC_STATUS where RESC_NAME = '{}'", name_iter->second);
+					const auto query_str = fmt::format(
+						"select RESC_STATUS where RESC_NAME = '{}'", irods::single_quotes_to_hex(name_iter->second));
 					for (auto&& row : irods::experimental::query_builder{}.build<RcComm>(conn, query_str)) {
 						status = std::move(row[0]);
 					}
@@ -622,7 +624,8 @@ namespace
 					// expose the parent context string. Use GenQuery to retrieve it.
 					std::string parent_context;
 					const auto query_str = fmt::format(
-						"select RESC_STATUS, RESC_PARENT_CONTEXT where RESC_NAME = '{}'", name_iter->second);
+						"select RESC_STATUS, RESC_PARENT_CONTEXT where RESC_NAME = '{}'",
+						irods::single_quotes_to_hex(name_iter->second));
 					for (auto&& row : irods::experimental::query_builder{}.build<RcComm>(conn, query_str)) {
 						status = std::move(row[0]);
 						parent_context = std::move(row[1]);
