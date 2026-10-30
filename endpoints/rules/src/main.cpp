@@ -329,8 +329,17 @@ namespace
 						boost::split(plugin_instances, es->errMsg[0]->msg, boost::is_any_of("\n"));
 					}
 
-					plugin_instances.erase(std::begin(plugin_instances)); // Remove unnecessary header.
-					plugin_instances.pop_back(); // Remove empty line as a result of splitting the string via a newline.
+					// Remove the header line and the trailing empty line produced by splitting on
+					// newlines. Guard both removals: a server that returns no message would
+					// otherwise cause erase()/pop_back() on an empty vector, which is undefined
+					// behavior.
+					if (!plugin_instances.empty()) {
+						plugin_instances.erase(std::begin(plugin_instances));
+					}
+
+					if (!plugin_instances.empty() && plugin_instances.back().empty()) {
+						plugin_instances.pop_back();
+					}
 
 					// Remove leading and trailing whitespace.
 					std::for_each(
