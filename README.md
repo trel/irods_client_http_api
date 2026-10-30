@@ -605,6 +605,14 @@ will not be able to query the required information from the desired OpenID Provi
 
 Before you can use OpenID with iRODS, you must enable one of the two shipped plugins, or develop your own to suit your specific needs.
 
+> [!IMPORTANT]
+> The mapping decides which iRODS account, including `rodsadmin` accounts, an OpenID user becomes. Only map on
+> claims that the end user cannot change at the OpenID Provider. The `sub` claim is the identifier OpenID Connect
+> guarantees to be stable and unique within an issuer, and is the recommended choice. Claims such as
+> `preferred_username`, `name` or `email` are frequently self-service editable, and `email` should only be used
+> when the provider also asserts `email_verified` and the mapping cannot be satisfied by an unverified address.
+> Review how each claim is populated at your provider before relying on it.
+
 #### Local File plugin
 
 Within the `user_mapping` stanza, set `plugin_path` to the absolute path of `libirods_http_api_plugin-local_file.so`.
@@ -613,6 +621,10 @@ On most Linux-based systems, the HTTP API user mapping plugins will be installed
 This plugin allows for the defining of mappings of iRODS users based on desired attributes.
 The attributes specified within the file can be updated, and the plugin will reload the file
 to update the mappings without having to restart the server.
+
+Because the file is reloaded whenever its modification time changes, anyone who can write to it can grant
+themselves any iRODS account. Restrict the file to the service account the HTTP API runs as (for example,
+mode `0600`) and protect the directory it lives in from being replaced.
 
 ##### Configuration
 
