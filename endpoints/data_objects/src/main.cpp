@@ -2267,7 +2267,7 @@ namespace
 				// to iRODS 5.1.0. For more information, see GitHub issue irods/irods#8912.
 
 				DataObjInp input{};
-				lpath_iter->second.copy(input.objPath, sizeof(DataObjInp::objPath) - 1);
+				irods::strncpy_null_terminated(input.objPath, lpath_iter->second.c_str());
 
 				rodsObjStat_t* output{};
 				std::int64_t data_id = -1;
@@ -2840,7 +2840,7 @@ namespace
 					}
 
 					DataObjInp input{};
-					lpath_iter->second.copy(input.objPath, sizeof(DataObjInp::objPath) - 1);
+					irods::strncpy_null_terminated(input.objPath, lpath_iter->second.c_str());
 
 					try {
 						input.dataSize = std::stoll(size_iter->second);

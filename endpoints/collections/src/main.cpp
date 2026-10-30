@@ -333,7 +333,7 @@ namespace
 						CollInp input{};
 						irods::at_scope_exit free_memory{[&input] { clearKeyVal(&input.condInput); }};
 
-						lpath_iter->second.copy(input.collName, sizeof(CollInp::collName) - 1);
+						irods::strncpy_null_terminated(input.collName, lpath_iter->second.c_str());
 						addKeyVal(&input.condInput, RECURSIVE_OPR__KW, "");
 
 						ec = rcCollCreate(static_cast<RcComm*>(conn), &input);

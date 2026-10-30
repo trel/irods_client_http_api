@@ -258,14 +258,14 @@ namespace irods::http::handler
 							// credentials for native authentication.
 
 							CheckAuthCredentialsInput input{};
-							username.copy(input.username, sizeof(CheckAuthCredentialsInput::username) - 1);
-							zone.copy(input.zone, sizeof(CheckAuthCredentialsInput::zone) - 1);
+							irods::strncpy_null_terminated(input.username, username.c_str());
+							irods::strncpy_null_terminated(input.zone, zone.c_str());
 
 							namespace adm = irods::experimental::administration;
 							const adm::user_password_property prop{password, rodsadmin_password};
 							const auto obfuscated_password =
 								irods::experimental::administration::obfuscate_password(prop);
-							obfuscated_password.copy(input.password, sizeof(CheckAuthCredentialsInput::password) - 1);
+							irods::strncpy_null_terminated(input.password, obfuscated_password.c_str());
 
 							int* correct{};
 

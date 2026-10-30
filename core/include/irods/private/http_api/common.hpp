@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -222,11 +223,26 @@ namespace irods
 
 	auto enable_ticket(RcComm& _comm, const std::string& _ticket) -> int;
 
+	/// Copies \p _src into the fixed-size buffer \p _dst, guaranteeing null-termination.
+	///
+	/// Inputs that do not fit are rejected rather than silently truncated. Truncating a
+	/// logical path, username or zone would cause the operation to be applied to a
+	/// different object than the one the client named.
+	///
+	/// \throws irods::exception with code USER_STRLEN_TOOLONG if \p _src does not fit.
 	template <std::size_t N>
 	// NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
-	constexpr auto strncpy_null_terminated(char (&_dst)[N], const char* _src) -> char*
+	auto strncpy_null_terminated(char (&_dst)[N], const char* _src) -> char*
 	{
-		return std::strncpy(_dst, _src, N - 1);
+		static_assert(N > 0);
+
+		if (std::strlen(_src) >= N) {
+			THROW(USER_STRLEN_TOOLONG, fmt::format("Input exceeds maximum length of [{}] characters.", N - 1));
+		}
+
+		std::strncpy(_dst, _src, N - 1);
+		_dst[N - 1] = '\0';
+		return _dst;
 	} // strncpy_null_terminated
 } // namespace irods
 

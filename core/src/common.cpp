@@ -106,6 +106,13 @@ namespace irods::http
 			result.assign(_v);
 		}
 
+		// A percent-encoded NUL (%00) would be truncated at by every C API the value is
+		// eventually handed to, so the iRODS server would see a different value than the
+		// one the client sent. Reject it outright.
+		if (result.find('\0') != std::string::npos) {
+			throw std::invalid_argument{"Percent-encoded data contains an embedded NUL character."};
+		}
+
 		return result;
 	} // decode
 
@@ -451,7 +458,15 @@ namespace irods::http
 				return _sess_ptr->send(irods::http::fail(status_type::method_not_allowed));
 			}
 
-			auto url = irods::http::parse_url(_req);
+			irods::http::url url;
+
+			try {
+				url = irods::http::parse_url(_req);
+			}
+			catch (const std::exception& e) {
+				logging::error("{}: Could not parse request URL: {}", __func__, e.what());
+				return _sess_ptr->send(irods::http::fail(status_type::bad_request));
+			}
 
 			const auto op_iter = url.query.find("op");
 			if (op_iter == std::end(url.query)) {
@@ -475,22 +490,28 @@ namespace irods::http
 
 			query_arguments_type args;
 
-			if (auto content_type = _req.base()["content-type"];
-			    boost::istarts_with(content_type, "multipart/form-data")) {
-				const auto boundary = irods::http::get_multipart_form_data_boundary(content_type);
+			try {
+				if (auto content_type = _req.base()["content-type"];
+				    boost::istarts_with(content_type, "multipart/form-data")) {
+					const auto boundary = irods::http::get_multipart_form_data_boundary(content_type);
 
-				if (!boundary) {
-					logging::error("{}: Could not extract [boundary] from [Content-Type] header. ", __func__);
+					if (!boundary) {
+						logging::error("{}: Could not extract [boundary] from [Content-Type] header. ", __func__);
+						return _sess_ptr->send(irods::http::fail(status_type::bad_request));
+					}
+
+					args = irods::http::parse_multipart_form_data(*boundary, _req.body());
+				}
+				else if (boost::istarts_with(content_type, "application/x-www-form-urlencoded")) {
+					args = irods::http::parse_urlencoded_data(_req.body());
+				}
+				else {
+					logging::error("{}: Content type [{}] not supported.", __func__, content_type);
 					return _sess_ptr->send(irods::http::fail(status_type::bad_request));
 				}
-
-				args = irods::http::parse_multipart_form_data(*boundary, _req.body());
 			}
-			else if (boost::istarts_with(content_type, "application/x-www-form-urlencoded")) {
-				args = irods::http::parse_urlencoded_data(_req.body());
-			}
-			else {
-				logging::error("{}: Content type [{}] not supported.", __func__, content_type);
+			catch (const std::exception& e) {
+				logging::error("{}: Could not parse request body: {}", __func__, e.what());
 				return _sess_ptr->send(irods::http::fail(status_type::bad_request));
 			}
 
