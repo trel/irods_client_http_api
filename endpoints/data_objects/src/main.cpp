@@ -872,8 +872,7 @@ namespace
 									"{}: Error while reading bytes from client socket; error=[{}]",
 									fn,
 									_ec.message());
-								return self->sess_ptr_->send(
-									irods::http::fail(self->res_, http::status::internal_server_error));
+								return self->fail_and_close(http::status::internal_server_error);
 							}
 
 							self->stream_bytes_to_irods();
@@ -897,9 +896,17 @@ namespace
 			}
 			catch (const std::exception& e) {
 				logging::error(*sess_ptr_, "{}: {}", __func__, e.what());
-				return sess_ptr_->send(irods::http::fail(res_, http::status::internal_server_error));
+				return fail_and_close(http::status::internal_server_error);
 			}
 		} // stream_bytes_from_client
+
+		// Sends an error response and closes the connection. The request body may not have
+		// been fully consumed, so the connection cannot be reused for another request.
+		auto fail_and_close(http::status _status) -> void
+		{
+			res_.keep_alive(false);
+			sess_ptr_->send(irods::http::fail(res_, _status));
+		} // fail_and_close
 
 		auto stream_bytes_to_irods() -> void
 		{
@@ -910,8 +917,7 @@ namespace
 							*self->sess_ptr_,
 							"{}: Output stream is in a bad state. Client should restart the entire transfer.",
 							fn);
-						return self->sess_ptr_->send(
-							irods::http::fail(self->res_, http::status::internal_server_error));
+						return self->fail_and_close(http::status::internal_server_error);
 					}
 
 					const auto to_send = self->buffer_.size() - self->bb_parser_.get().body().size;
@@ -922,11 +928,11 @@ namespace
 				}
 				catch (const json::exception& e) {
 					logging::error(*self->sess_ptr_, "{}: {}", fn, e.what());
-					return self->sess_ptr_->send(irods::http::fail(self->res_, http::status::internal_server_error));
+					return self->fail_and_close(http::status::internal_server_error);
 				}
 				catch (const std::exception& e) {
 					logging::error(*self->sess_ptr_, "{}: {}", fn, e.what());
-					return self->sess_ptr_->send(irods::http::fail(self->res_, http::status::internal_server_error));
+					return self->fail_and_close(http::status::internal_server_error);
 				}
 			});
 		} // stream_bytes_to_irods
@@ -3529,8 +3535,13 @@ namespace irods::http::endpoint_operation
 	{
 		const auto& req = _sess_ptr->parser()->get();
 
+		// This operation is dispatched after only the request headers have been read. Any
+		// response sent before the body has been consumed must close the connection,
+		// otherwise the session would attempt to parse the unread body as the next HTTP
+		// request on the same socket.
 		auto result = irods::http::resolve_client_identity(req);
 		if (result.response) {
+			result.response->keep_alive(false);
 			return _sess_ptr->send(std::move(*result.response));
 		}
 
@@ -3538,10 +3549,12 @@ namespace irods::http::endpoint_operation
 
 		logging::info(*_sess_ptr, "{}: client_info.username = [{}]", __func__, client_info.username);
 
+		// "res" is only ever used for error responses sent before the body has been read.
+		// See the comment above for why keep-alive is disabled.
 		::http::response<::http::string_body> res{::http::status::ok, req.version()};
 		res.set(::http::field::server, irods::http::version::server_name);
 		res.set(::http::field::content_type, "application/json");
-		res.keep_alive(req.keep_alive());
+		res.keep_alive(false);
 
 		try {
 			// Used to determine whether the data object should be closed following the write
