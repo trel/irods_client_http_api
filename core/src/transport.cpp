@@ -174,6 +174,17 @@ namespace irods::http
 		-> std::unique_ptr<transport>
 	{
 		if (_scheme == boost::urls::scheme::http) {
+			// Endpoints discovered from the provider (jwks_uri, introspection_endpoint) are
+			// subject to the same rule as provider_url itself.
+			static const auto allow_insecure =
+				irods::http::globals::oidc_configuration().value("allow_insecure_provider_url", false);
+
+			if (!allow_insecure) {
+				throw std::invalid_argument{
+					"Refusing to use plain http for OpenID Provider endpoint. Set [allow_insecure_provider_url] "
+					"to true to override this for non-production use."};
+			}
+
 			return std::make_unique<plain_transport>(_ctx);
 		}
 		if (_scheme == boost::urls::scheme::https) {

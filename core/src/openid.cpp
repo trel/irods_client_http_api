@@ -237,7 +237,13 @@ namespace irods::http::openid
 		const auto ttl = introspection_cache_timeout();
 
 		if (ttl.count() <= 0) {
-			return validate_using_introspection_endpoint_uncached(_bearer_token);
+			try {
+				return validate_using_introspection_endpoint_uncached(_bearer_token);
+			}
+			catch (const std::exception& e) {
+				logging::error("{}: Error while contacting introspection endpoint: {}", __func__, e.what());
+				return std::nullopt;
+			}
 		}
 
 		const auto key = sha256_hex(_bearer_token);
@@ -247,7 +253,15 @@ namespace irods::http::openid
 			return cached->result;
 		}
 
-		auto result = validate_using_introspection_endpoint_uncached(_bearer_token);
+		std::optional<nlohmann::json> result;
+
+		try {
+			result = validate_using_introspection_endpoint_uncached(_bearer_token);
+		}
+		catch (const std::exception& e) {
+			logging::error("{}: Error while contacting introspection endpoint: {}", __func__, e.what());
+			return std::nullopt;
+		}
 
 		auto expires_at = std::chrono::steady_clock::now() + ttl;
 

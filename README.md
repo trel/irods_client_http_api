@@ -291,7 +291,20 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
                 // where the .well-known configuration is.
                 // The protocol will determine the default port used if
                 // none is specified in the url.
+                //
+                // The url must use https. The HTTP API sends the client
+                // secret to, and learns which keys may sign access tokens
+                // from, this provider. The server will refuse to start if a
+                // plain http url is given unless "allow_insecure_provider_url"
+                // is set to true. The issuer reported by the provider must
+                // match this url.
                 "provider_url": "https://oidc.example.org/realms/irods",
+
+                // Permits a plain http provider_url (and http endpoints in
+                // the provider's discovery document). Intended only for local
+                // development against a test provider. Optional. Defaults to
+                // false.
+                "allow_insecure_provider_url": false,
 
                 // The client id given to the application by OIDC provider.
                 "client_id": "irods_http_api",
@@ -408,7 +421,13 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
             // - CS_NEG_REFUSE:    Do not use secure communication.
             // - CS_NEG_REQUIRE:   Demand secure communication.
             // - CS_NEG_DONT_CARE: Let the server decide.
-            "client_server_policy": "CS_NEG_REFUSE",
+            //
+            // CS_NEG_REQUIRE is strongly recommended. Without TLS, data object
+            // contents, catalog results, password material and tickets cross
+            // the network between the HTTP API and iRODS unencrypted. If the
+            // "tls" stanza is omitted entirely, the HTTP API falls back to
+            // CS_NEG_REFUSE and logs a warning at startup.
+            "client_server_policy": "CS_NEG_REQUIRE",
 
             // The file containing trusted CA certificates in PEM format.
             //
@@ -426,7 +445,11 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
             // - hostname: Equivalent to "cert", but also verifies the FQDN
             //             of the iRODS server matches either the common
             //             name or one of the subjectAltNames.
-            "verify_server": "cert",
+            //
+            // "hostname" is strongly recommended. "cert" accepts any
+            // certificate issued by a trusted CA, regardless of which host it
+            // was issued for.
+            "verify_server": "hostname",
 
             // Controls whether advanced negotiation is used.
             //
@@ -648,6 +671,6 @@ Further documentation on the interface functions are within the file.
 
 ## Secure Communication (SSL/TLS)
 
-The HTTP API does not handle SSL/TLS termination itself. Deployments should plan to provide a reverse proxy to handle SSL/TLS termination _in front of_ the HTTP API for secure communication with the client.
+The HTTP API does not handle SSL/TLS termination itself. Deployments should plan to provide a reverse proxy to handle SSL/TLS termination _in front of_ the HTTP API for secure communication with the client. The HTTP API logs a warning at startup when it listens on a non-loopback address as a reminder of this requirement. Bearer tokens, iRODS passwords and data pass over the HTTP connection, so exposing the HTTP API directly without TLS is not safe.
 
 Popular proxy servers include nginx, Apache httpd, and HAProxy.

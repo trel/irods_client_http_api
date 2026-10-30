@@ -281,6 +281,9 @@ constexpr auto default_jsonschema() -> std::string_view
                                     "type": "integer",
                                     "minimum": 1
                                 },
+                                "allow_insecure_provider_url": {
+                                    "type": "boolean"
+                                },
                                 "tls_certificate_directories": {
                                     "type": "array",
                                     "items": {
@@ -593,9 +596,9 @@ auto print_configuration_template() -> void
         "zone": "<string>",
 
         "tls": {{
-            "client_server_policy": "CS_NEG_REFUSE",
+            "client_server_policy": "CS_NEG_REQUIRE",
             "ca_certificate_file": "<string>",
-            "verify_server": "cert",
+            "verify_server": "hostname",
             "client_server_negotiation": "request_server_negotiation",
             "encryption_algorithm": "AES-256-CBC",
             "encryption_key_size": 32,
@@ -810,7 +813,7 @@ auto init_tls(const json& _config) -> void
 	// clang-format off
 	set_env_string("client_server_policy", irods::KW_CFG_IRODS_CLIENT_SERVER_POLICY, "CS_NEG_REFUSE");
 	set_env_string("ca_certificate_file", irods::KW_CFG_IRODS_SSL_CA_CERTIFICATE_FILE);
-	set_env_string("verify_server", irods::KW_CFG_IRODS_SSL_VERIFY_SERVER, "cert");
+	set_env_string("verify_server", irods::KW_CFG_IRODS_SSL_VERIFY_SERVER, "hostname");
 #ifndef IRODS_DEV_PACKAGE_IS_AT_LEAST_IRODS_5
 	set_env_string("client_server_negotiation", irods::KW_CFG_IRODS_CLIENT_SERVER_NEGOTIATION, "request_server_negotiation");
 #endif
@@ -825,6 +828,29 @@ auto init_tls(const json& _config) -> void
 	// NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
 	set_env_int("encryption_salt_size", irods::KW_CFG_IRODS_ENCRYPTION_SALT_SIZE, 8);
 	// clang-format on
+
+	// Make the consequences of the effective TLS settings visible at startup. The
+	// fallback for a missing "tls" stanza remains cleartext for backward compatibility,
+	// but operators should not discover that by accident.
+	{
+		const auto policy =
+			_config.value(json::json_pointer{"/irods_client/tls/client_server_policy"}, std::string{"CS_NEG_REFUSE"});
+		const auto verify =
+			_config.value(json::json_pointer{"/irods_client/tls/verify_server"}, std::string{"hostname"});
+
+		if (policy == "CS_NEG_REFUSE") {
+			logging::warn(
+				"TLS is disabled for connections to the iRODS server (client_server_policy is CS_NEG_REFUSE). "
+				"Data object contents, catalog results, password material and tickets will cross the network "
+				"unencrypted. Set irods_client.tls.client_server_policy to CS_NEG_REQUIRE to enable TLS.");
+		}
+		else if (verify != "hostname") {
+			logging::warn(
+				"TLS server verification is set to [{}]. Only [hostname] verifies that the certificate was issued "
+				"for the iRODS server being contacted. Set irods_client.tls.verify_server to [hostname].",
+				verify);
+		}
+	}
 } // init_tls
 
 auto init_irods_connection_pool(const json& _config) -> std::unique_ptr<irods::connection_pool>
@@ -892,6 +918,19 @@ auto load_oidc_configuration(const json& _config, json& _oi_config, json& _endpo
 		}
 
 		const auto url{*parsed_uri};
+
+		// The provider URL carries the client_secret (introspection) and determines which
+		// keys are trusted to sign tokens (JWKS). Plain HTTP exposes both to anyone on the
+		// network path and allows the responses to be forged. Refuse it unless the
+		// administrator has explicitly opted in, e.g. for a local test provider.
+		if (url.scheme_id() != boost::urls::scheme::https && !_oi_config.value("allow_insecure_provider_url", false)) {
+			logging::error(
+				"provider_url [{}] does not use https. Refusing to continue. Set "
+				"[allow_insecure_provider_url] to true to override this for non-production use.",
+				provider);
+			return false;
+		}
+
 		const auto path{fmt::format("{}/.well-known/openid-configuration", url.path())};
 		const auto port{irods::http::get_port_from_url(url)};
 
@@ -967,6 +1006,10 @@ auto load_oidc_configuration(const json& _config, json& _oi_config, json& _endpo
 	}
 	catch (const boost::beast::system_error& e) {
 		logging::error("Unable to establish connection to OpenID Provider. Reason: [{}]", e.what());
+		return false;
+	}
+	catch (const std::exception& e) {
+		logging::error("Error while loading OpenID Provider configuration. Reason: [{}]", e.what());
 		return false;
 	}
 
@@ -1216,6 +1259,13 @@ auto main(int _argc, char* _argv[]) -> int
 
 		const auto address = net::ip::make_address(http_server_config.at("host").get_ref<const std::string&>());
 		const auto port = http_server_config.at("port").get<std::uint16_t>();
+
+		if (!address.is_loopback()) {
+			logging::warn(
+				"Listening on non-loopback address [{}]. The HTTP API does not terminate TLS. Bearer tokens and "
+				"data will be exposed unless a TLS-terminating reverse proxy sits in front of this service.",
+				address.to_string());
+		}
 		const auto request_thread_count =
 			std::max(http_server_config.at(json::json_pointer{"/requests/threads"}).get<int>(), 1);
 
