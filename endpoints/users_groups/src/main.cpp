@@ -4,6 +4,7 @@
 #include "irods/private/http_api/compatibility.hpp"
 #include "irods/private/http_api/globals.hpp"
 #include "irods/private/http_api/log.hpp"
+#include "irods/private/http_api/process_stash.hpp"
 #include "irods/private/http_api/session.hpp"
 #include "irods/private/http_api/shared_api_operations.hpp"
 #include "irods/private/http_api/version.hpp"
@@ -14,6 +15,7 @@
 #include <irods/user_administration.hpp>
 #include <irods/version.hpp>
 
+#include <boost/any.hpp>
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 #include <boost/beast/http.hpp>
@@ -199,6 +201,33 @@ namespace
 			});
 	} // op_create_user
 
+	namespace
+	{
+		// Revokes every bearer token issued via Basic authentication to the given local
+		// zone user. Called after the user's password is changed or the user is removed so
+		// that existing sessions do not outlive the credentials they were obtained with.
+		auto revoke_bearer_tokens_for_user(const std::string& _username, const std::string& _zone) -> void
+		{
+			static const auto& local_zone = irods::http::globals::configuration()
+			                                    .at(json::json_pointer{"/irods_client/zone"})
+			                                    .get_ref<const std::string&>();
+
+			if (_zone != local_zone) {
+				return;
+			}
+
+			const auto count = irods::http::process_stash::erase_if([&_username](const auto&, const auto& _v) {
+				const auto* info = boost::any_cast<const irods::http::authenticated_client_info>(&_v);
+				return info && info->auth_scheme == irods::http::authorization_scheme::basic &&
+				       info->username == _username;
+			});
+
+			if (count > 0) {
+				logging::info("Revoked [{}] bearer token(s) for user [{}].", count, _username);
+			}
+		} // revoke_bearer_tokens_for_user
+	} // anonymous namespace
+
 	IRODS_HTTP_API_ENDPOINT_OPERATION_SIGNATURE(op_remove_user)
 	{
 		auto result = irods::http::resolve_client_identity(_req);
@@ -232,6 +261,8 @@ namespace
 
 					auto conn = irods::get_connection(client_info.username);
 					adm::client::remove_user(conn, adm::user{name_iter->second, zone_iter->second});
+
+					revoke_bearer_tokens_for_user(name_iter->second, zone_iter->second);
 
 					// clang-format off
 					res.body() = json{
@@ -308,6 +339,9 @@ namespace
 
 					auto conn = irods::get_connection(client_info.username);
 					adm::client::modify_user(conn, adm::user{name_iter->second, zone_iter->second}, prop);
+
+					// Sessions obtained with the old password must not survive the change.
+					revoke_bearer_tokens_for_user(name_iter->second, zone_iter->second);
 
 					res.body() = json{{"irods_response", {{"status_code", 0}}}}.dump();
 				}

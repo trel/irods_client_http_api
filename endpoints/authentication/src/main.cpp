@@ -161,6 +161,49 @@ namespace irods::http::handler
 					return _sess_ptr->send(fail(status_type::bad_request));
 				}
 
+				// Bearer case: the only supported operation is "logout", which revokes the
+				// presented token immediately instead of waiting for it to expire.
+				if (iter->value().starts_with("Bearer ")) {
+					constexpr auto bearer_scheme_prefix_size = 7;
+					std::string token{iter->value().substr(bearer_scheme_prefix_size)};
+					boost::trim(token);
+
+					irods::http::query_arguments_type args;
+					try {
+						if (boost::istarts_with(hdrs["content-type"], "application/x-www-form-urlencoded")) {
+							args = irods::http::parse_urlencoded_data(_req.body());
+						}
+					}
+					catch (const std::exception& e) {
+						logging::error(*_sess_ptr, "{}: Could not parse request body: {}", fn, e.what());
+						return _sess_ptr->send(fail(status_type::bad_request));
+					}
+
+					const auto op_iter = args.find("op");
+					if (op_iter == std::end(args) || op_iter->second != "logout") {
+						logging::error(*_sess_ptr, "{}: Bearer scheme requires [op=logout].", fn);
+						return _sess_ptr->send(fail(status_type::bad_request));
+					}
+
+					if (!irods::http::process_stash::erase(token)) {
+						logging::debug(
+							*_sess_ptr,
+							"{}: Logout requested for unknown bearer token [{}].",
+							fn,
+							irods::http::token_fingerprint(token));
+						return _sess_ptr->send(fail(status_type::unauthorized));
+					}
+
+					logging::info(
+						*_sess_ptr, "{}: Revoked bearer token [{}].", fn, irods::http::token_fingerprint(token));
+
+					response_type res{status_type::ok, _req.version()};
+					res.set(field_type::server, irods::http::version::server_name);
+					res.keep_alive(_req.keep_alive());
+					res.prepare_payload();
+					return _sess_ptr->send(std::move(res));
+				}
+
 				// Basic Auth case
 				if (const auto pos{iter->value().find("Basic ")}; pos != std::string_view::npos) {
 					constexpr auto basic_auth_scheme_prefix_size = 6;

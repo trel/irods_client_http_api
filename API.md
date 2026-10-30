@@ -28,6 +28,20 @@ Attempting to use an expired or invalid token will result in a response containi
 
 Reauthentication can be performed at anytime and will result in a brand new token. This does NOT invalidate previously acquired tokens.
 
+#### Logout
+
+A token can be revoked before it expires by sending it back to the `/authenticate` endpoint with `op=logout`.
+
+```bash
+curl -X POST http://localhost:<port>/irods-http-api/<version>/authenticate \
+    -H 'Authorization: Bearer <token>' \
+    --data-urlencode 'op=logout'
+```
+
+A status code of **200 OK** indicates the token was revoked. A status code of **401 Unauthorized** indicates the token was unknown or had already expired.
+
+All tokens belonging to a user are also revoked when that user's password is changed or the user is removed through the [users-groups](#user-and-group-operations) endpoint. Password changes made outside of the HTTP API do not revoke tokens; choose `timeout_in_seconds` accordingly.
+
 ### Scheme: OpenID Connect (OIDC)
 
 For authenticating with OpenID Connect, the HTTP API can be run as an OAuth Protected Resource.
