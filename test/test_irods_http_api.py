@@ -4254,15 +4254,15 @@ class test_information_endpoint(unittest.TestCase):
 
         info = r.json()
         self.assertIn('api_version', info)
-        self.assertIn('build', info)
         self.assertIn('irods_zone', info)
         self.assertIn('max_number_of_streams_per_parallel_write_handle', info)
         self.assertIn('max_number_of_rows_per_catalog_query', info)
         self.assertIn('max_size_of_request_body_in_bytes', info)
         self.assertIn('openid_connect_enabled', info)
 
-        # This property should not be available because the request is not from
+        # These properties should not be available because the request is not from
         # an authenticated user.
+        self.assertNotIn('build', info)
         self.assertNotIn('irods_server_version', info)
 
     def test_irods_server_version_is_included_in_json_structure_for_authenticated_requests(self):

@@ -1351,7 +1351,7 @@ If an HTTP status code of 200 is returned, the body of the response will contain
 ```js
 {
     "api_version": "string",
-    "build": "string",
+    "build": "string", // Included for authenticated requests.
     "irods_server_version": "string", // Included for authenticated requests.
     "irods_zone": "string",
     "max_number_of_streams_per_parallel_write_handle": 0,

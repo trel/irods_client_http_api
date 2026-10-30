@@ -39,7 +39,6 @@ namespace irods::http::handler
 			// clang-format off
 			json server_info{
 				{"api_version", irods::http::version::api_version},
-				{"build", irods::http::version::sha},
 				{"irods_zone", irods_client_config.at("zone")},
 				{"max_number_of_streams_per_parallel_write_handle", irods_client_config.at("max_number_of_streams_per_parallel_write_handle")},
 				{"max_number_of_rows_per_catalog_query", irods_client_config.at("max_number_of_rows_per_catalog_query")},
@@ -48,8 +47,11 @@ namespace irods::http::handler
 			};
 			// clang-format on
 
-			// Include the version of the iRODS server if this is an authenticated request.
+			// Include the exact build of the HTTP API and the version of the iRODS server
+			// only for authenticated requests. Both aid fingerprinting of the deployment and
+			// are of no use to a client that has not yet authenticated.
 			if (auto result = irods::http::resolve_client_identity(_req); !result.response) {
+				server_info["build"] = irods::http::version::sha;
 				server_info["irods_server_version"] = globals::get_irods_server_version();
 			}
 
