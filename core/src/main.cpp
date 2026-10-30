@@ -495,6 +495,10 @@ constexpr auto default_jsonschema() -> std::string_view
                     "type": "integer",
                     "minimum": 1
                 },
+                "max_number_of_dedicated_read_connections": {
+                    "type": "integer",
+                    "minimum": 1
+                },
                 "max_number_of_bytes_per_write_operation": {
                     "type": "integer",
                     "minimum": 1
@@ -618,6 +622,7 @@ auto print_configuration_template() -> void
         "parallel_write_handle_idle_timeout_in_seconds": 3600,
 
         "max_number_of_bytes_per_read_operation": 1048576,
+        "max_number_of_dedicated_read_connections": 15,
         "max_number_of_bytes_per_write_operation": 1048576,
 
         "max_number_of_rows_per_catalog_query": 15

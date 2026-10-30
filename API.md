@@ -909,6 +909,8 @@ curl http://localhost:<port>/irods-http-api/<version>/data-objects \
 
 If an HTTP status code of 200 is returned, the body of the response will contain the bytes read from the data object.
 
+Reads that request more than `max_number_of_bytes_per_read_operation` bytes are served over a dedicated iRODS connection. If the server has already reached `max_number_of_dedicated_read_connections`, the HTTP API will return a HTTP status code of 503 (Service Unavailable) and the client should retry later.
+
 If there was an error, expect an HTTP status code in either the 4XX or 5XX range.
 
 ### write

@@ -274,6 +274,69 @@ namespace
 	std::atomic<int> g_active_parallel_write_streams;
 	// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
 
+	// Number of dedicated iRODS connections currently held by large read operations.
+	// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+	std::atomic<int> g_active_dedicated_read_connections;
+
+	// Reserves one slot for a dedicated read connection. The slot is released when
+	// the object is destroyed, i.e. when the incremental_read that owns it completes
+	// or fails. Each dedicated connection corresponds to an agent process on the
+	// iRODS server, so the number of them must be bounded.
+	class dedicated_read_connection_slot
+	{
+	  public:
+		dedicated_read_connection_slot() = default;
+
+		dedicated_read_connection_slot(const dedicated_read_connection_slot&) = delete;
+		auto operator=(const dedicated_read_connection_slot&) -> dedicated_read_connection_slot& = delete;
+
+		dedicated_read_connection_slot(dedicated_read_connection_slot&& _other) noexcept
+			: held_{std::exchange(_other.held_, false)}
+		{
+		}
+
+		auto operator=(dedicated_read_connection_slot&& _other) noexcept -> dedicated_read_connection_slot&
+		{
+			if (this != &_other) {
+				release();
+				held_ = std::exchange(_other.held_, false);
+			}
+			return *this;
+		}
+
+		~dedicated_read_connection_slot()
+		{
+			release();
+		}
+
+		// Attempts to reserve a slot. Returns false if the configured maximum is reached.
+		auto try_acquire(int _max) noexcept -> bool
+		{
+			if (held_) {
+				return true;
+			}
+
+			if (g_active_dedicated_read_connections.fetch_add(1) >= _max) {
+				g_active_dedicated_read_connections.fetch_sub(1);
+				return false;
+			}
+
+			held_ = true;
+			return true;
+		} // try_acquire
+
+		auto release() noexcept -> void
+		{
+			if (held_) {
+				g_active_dedicated_read_connections.fetch_sub(1);
+				held_ = false;
+			}
+		} // release
+
+	  private:
+		bool held_ = false;
+	}; // class dedicated_read_connection_slot
+
 	// Closes the streams associated with a parallel write handle. Secondary streams
 	// are closed first without updating the catalog. The primary stream is closed
 	// last so that the catalog is updated and policy (e.g. replication) is triggered
@@ -515,7 +578,8 @@ namespace
 			std::unique_ptr<io::client::native_transport>& _tp,
 			io::idstream& _in,
 			std::int64_t _buffer_size,
-			std::int64_t _remaining_bytes)
+			std::int64_t _remaining_bytes,
+			dedicated_read_connection_slot _slot)
 			: sess_ptr_{_sess_ptr->shared_from_this()}
 			, res_{http::status::ok, _http_version}
 			, serializer_{res_}
@@ -524,6 +588,7 @@ namespace
 			, in_{std::move(_in)}
 			, buffer_(_buffer_size)
 			, remaining_bytes_{_remaining_bytes}
+			, slot_{std::move(_slot)}
 		{
 			res_.set(http::field::server, irods::http::version::server_name);
 			res_.set(http::field::content_type, "application/octet-stream");
@@ -580,6 +645,15 @@ namespace
 					self->res_.body().more = true;
 				}
 
+				// Apply the request timeout to every chunk written to the client. Without this,
+				// a client that reads slowly (or not at all) holds the dedicated iRODS connection
+				// indefinitely.
+				static const auto timeout = std::chrono::seconds{
+					irods::http::globals::configuration()
+						.at(json::json_pointer{"/http_server/requests/timeout_in_seconds"})
+						.get<int>()};
+				self->sess_ptr_->stream().expires_after(timeout);
+
 				async_write(
 					self->sess_ptr_->stream(),
 					self->serializer_,
@@ -607,6 +681,9 @@ namespace
 
 		std::vector<char> buffer_;
 		std::int64_t remaining_bytes_;
+
+		// Released when this object is destroyed.
+		dedicated_read_connection_slot slot_;
 	}; // incremental_read
 
 	class incremental_write : public std::enable_shared_from_this<incremental_write>
@@ -1012,6 +1089,27 @@ namespace
 							.at(json::json_pointer{"/irods_client/enable_4_2_compatibility"})
 							.get<bool>();
 
+					// Bound the number of concurrent dedicated connections. Each one is an agent
+					// process on the iRODS server, so an unbounded number lets a single client
+					// exhaust the server for everyone.
+					static const auto max_dedicated_read_connections =
+						irods::http::globals::configuration()
+							.at("irods_client")
+							.value("max_number_of_dedicated_read_connections", 15);
+
+					dedicated_read_connection_slot slot;
+					if (!slot.try_acquire(max_dedicated_read_connections)) {
+						logging::error(
+							*_sess_ptr,
+							"{}: Maximum number of concurrent large read operations [{}] reached.",
+							fn,
+							max_dedicated_read_connections);
+						res.result(http::status::service_unavailable);
+						res.set(http::field::retry_after, "5");
+						res.prepare_payload();
+						return _sess_ptr->send(std::move(res));
+					}
+
 					irods::experimental::client_connection dedicated_conn{irods::experimental::defer_connection};
 
 					if (enable_4_2_compat) {
@@ -1133,7 +1231,7 @@ namespace
 
 					// clang-format off
 					std::make_shared<incremental_read>(
-						_sess_ptr, _req.version(), _req.keep_alive(), dedicated_conn, tp, in, read_buffer_size, count)
+						_sess_ptr, _req.version(), _req.keep_alive(), dedicated_conn, tp, in, read_buffer_size, count, std::move(slot))
 							->start();
 					// clang-format on
 

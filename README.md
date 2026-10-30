@@ -522,6 +522,14 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
         // during a single read operation.
         "max_number_of_bytes_per_read_operation": 1048576,
 
+        // Read operations that request more bytes than fit in a single read
+        // are served over a dedicated iRODS connection for the duration of
+        // the transfer. This is the maximum number of such connections that
+        // may exist at one time across all clients. Requests that would
+        // exceed it receive an HTTP status code of 503. Optional. Defaults
+        // to 15 if not set.
+        "max_number_of_dedicated_read_connections": 15,
+
         // The maximum number of bytes that can be written to a data object
         // during a single write operation.
         "max_number_of_bytes_per_write_operation": 1048576,
