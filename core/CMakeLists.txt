@@ -17,6 +17,7 @@ add_library(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/multipart_form_data.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/openid.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/process_stash.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/rate_limiter.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/session.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/transport.cpp"
 )

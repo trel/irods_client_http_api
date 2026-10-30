@@ -5,6 +5,7 @@
 #include "irods/private/http_api/session.hpp"
 #include "irods/private/http_api/transport.hpp"
 #include "irods/private/http_api/process_stash.hpp"
+#include "irods/private/http_api/rate_limiter.hpp"
 #include "irods/private/http_api/version.hpp"
 
 #include <irods/client_connection.hpp>
@@ -207,6 +208,27 @@ constexpr auto default_jsonschema() -> std::string_view
                         "eviction_check_interval_in_seconds": {
                             "type": "integer",
                             "minimum": 1
+                        },
+                        "max_number_of_bearer_tokens": {
+                            "type": "integer",
+                            "minimum": 1
+                        },
+                        "rate_limiting": {
+                            "type": "object",
+                            "properties": {
+                                "max_attempts_per_ip": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "max_failed_attempts_per_user": {
+                                    "type": "integer",
+                                    "minimum": 0
+                                },
+                                "window_in_seconds": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                }
+                            }
                         },
                         "basic": {
                             "type": "object",
@@ -508,6 +530,13 @@ auto print_configuration_template() -> void
 
         "authentication": {{
             "eviction_check_interval_in_seconds": 60,
+            "max_number_of_bearer_tokens": 10000,
+
+            "rate_limiting": {{
+                "max_attempts_per_ip": 60,
+                "max_failed_attempts_per_user": 10,
+                "window_in_seconds": 60
+            }},
 
             "basic": {{
                 "timeout_in_seconds": 3600
@@ -1008,6 +1037,10 @@ class process_stash_eviction_manager
 				return erase_value;
 			});
 
+			if (const auto n = irods::http::rate_limiter::evict_stale_entries(); n > 0) {
+				logging::trace("Evicted [{}] stale authentication rate limiting counters.", n);
+			}
+
 			// Closing abandoned parallel write handles performs network I/O against the
 			// iRODS server, so it is done on the background thread pool rather than on
 			// the HTTP request threads.
@@ -1224,6 +1257,17 @@ auto main(int _argc, char* _argv[]) -> int
 		net::thread_pool request_handler_threads(request_thread_count);
 		for (auto i = request_thread_count - 1; i > 0; --i) {
 			net::post(request_handler_threads, [&ioc] { ioc.run(); });
+		}
+
+		// Configure throttling of authentication attempts. All properties are optional.
+		{
+			const auto& auth_config = http_server_config.at("authentication");
+			const auto rl = auth_config.value("rate_limiting", json::object());
+
+			irods::http::rate_limiter::configure(irods::http::rate_limiter::limits{
+				.max_attempts_per_ip = rl.value("max_attempts_per_ip", 60),
+				.max_failed_attempts_per_user = rl.value("max_failed_attempts_per_user", 10),
+				.window = std::chrono::seconds{rl.value("window_in_seconds", 60)}});
 		}
 
 		// Launch eviction check for expired bearer tokens.

@@ -81,4 +81,10 @@ namespace irods::http::process_stash
 
 		return handles;
 	} // handles
+
+	auto size() -> std::size_t
+	{
+		std::shared_lock lock{g_mtx};
+		return g_stash.size();
+	} // size
 } // namespace irods::http::process_stash

@@ -245,6 +245,35 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
             // bearer tokens.
             "eviction_check_interval_in_seconds": 60,
 
+            // The maximum number of bearer tokens the server will hold in
+            // memory at one time. Authentication requests that would exceed
+            // this limit receive an HTTP status code of 503. Optional.
+            // Defaults to 10000 if not set.
+            "max_number_of_bearer_tokens": 10000,
+
+            // Throttles requests to the /authenticate endpoint. Clients that
+            // exceed a limit receive an HTTP status code of 429 along with a
+            // Retry-After header. Setting a limit to 0 disables it. All
+            // properties are optional and default to the values shown.
+            //
+            // NOTE: Limits are keyed by the address of the TCP peer. If the
+            // HTTP API sits behind a reverse proxy, all clients share the
+            // proxy's address. In that case, enforce per-client limits at the
+            // proxy and raise or disable "max_attempts_per_ip" here.
+            "rate_limiting": {
+                // Maximum number of authentication attempts, successful or
+                // not, accepted from one client address within the window.
+                "max_attempts_per_ip": 60,
+
+                // Maximum number of failed authentication attempts for one
+                // username within the window. Further attempts for that
+                // username are rejected until the window elapses.
+                "max_failed_attempts_per_user": 10,
+
+                // Length of the window used by the limits above.
+                "window_in_seconds": 60
+            },
+
             // Defines options for the "Basic" authentication scheme.
             "basic": {
                 // The amount of time before a user's authentication

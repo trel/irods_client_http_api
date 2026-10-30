@@ -84,6 +84,11 @@ namespace irods::http::process_stash
 	///
 	/// \since 4.2.12
 	auto handles() -> std::vector<std::string>;
+
+	/// Returns the number of entries in the process stash.
+	///
+	/// This function is thread-safe.
+	auto size() -> std::size_t;
 } // namespace irods::http::process_stash
 
 #endif // IRODS_HTTP_PROCESS_STASH_HPP

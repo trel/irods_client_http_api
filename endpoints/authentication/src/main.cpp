@@ -4,6 +4,7 @@
 #include "irods/private/http_api/globals.hpp"
 #include "irods/private/http_api/log.hpp"
 #include "irods/private/http_api/process_stash.hpp"
+#include "irods/private/http_api/rate_limiter.hpp"
 #include "irods/private/http_api/openid.hpp"
 #include "irods/private/http_api/session.hpp"
 #include "irods/private/http_api/transport.hpp"
@@ -46,6 +47,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // clang-format off
@@ -82,10 +84,68 @@ namespace irods::http::handler
 		return {std::move(username), std::move(password)};
 	}
 
+	namespace
+	{
+		// Builds the response for a client that has exceeded an authentication rate limit.
+		auto too_many_attempts(const request_type& _req) -> response_type
+		{
+			response_type res{status_type::too_many_requests, _req.version()};
+			res.set(field_type::server, irods::http::version::server_name);
+			res.set(
+				field_type::retry_after, std::to_string(irods::http::rate_limiter::configured_limits().window.count()));
+			res.keep_alive(_req.keep_alive());
+			res.prepare_payload();
+			return res;
+		} // too_many_attempts
+
+		// Issues a bearer token for _username, or returns an error response if the server
+		// has reached the configured maximum number of outstanding tokens.
+		auto issue_bearer_token(const request_type& _req, std::string _username, int _timeout_in_seconds)
+			-> response_type
+		{
+			static const auto max_tokens = irods::http::globals::configuration()
+			                                   .at("http_server")
+			                                   .at("authentication")
+			                                   .value("max_number_of_bearer_tokens", 10000);
+
+			// The check is advisory rather than exact: concurrent requests may overshoot the
+			// limit by a handful of entries, which is acceptable for a resource guard.
+			if (std::cmp_greater_equal(irods::http::process_stash::size(), max_tokens)) {
+				logging::error(
+					"{}: Maximum number of bearer tokens [{}] reached. Rejecting request.", __func__, max_tokens);
+				response_type res{status_type::service_unavailable, _req.version()};
+				res.set(field_type::server, irods::http::version::server_name);
+				res.keep_alive(_req.keep_alive());
+				res.prepare_payload();
+				return res;
+			}
+
+			auto bearer_token = irods::http::process_stash::insert(authenticated_client_info{
+				.auth_scheme = authorization_scheme::basic,
+				.username = std::move(_username),
+				.expires_at = std::chrono::steady_clock::now() + std::chrono::seconds{_timeout_in_seconds}});
+
+			response_type res{status_type::ok, _req.version()};
+			res.set(field_type::server, irods::http::version::server_name);
+			res.set(field_type::content_type, "text/plain");
+			res.keep_alive(_req.keep_alive());
+			res.body() = std::move(bearer_token);
+			res.prepare_payload();
+			return res;
+		} // issue_bearer_token
+	} // anonymous namespace
+
 	IRODS_HTTP_API_ENDPOINT_ENTRY_FUNCTION_SIGNATURE(authentication)
 	{
 		// Handle posts
 		if (_req.method() == boost::beast::http::verb::post) {
+			// Throttle attempts per client address before any work is done. This also
+			// covers malformed requests so that they cannot be used to tie up resources.
+			if (!irods::http::rate_limiter::record_attempt(_sess_ptr->ip())) {
+				logging::warn(*_sess_ptr, "{}: Too many authentication attempts from client address.", __func__);
+				return _sess_ptr->send(too_many_attempts(_req));
+			}
+
 			irods::http::globals::background_task([fn = __func__, _sess_ptr, _req = std::move(_req)] {
 				const auto& hdrs{_req.base()};
 				const auto iter{hdrs.find("authorization")};
@@ -105,34 +165,48 @@ namespace irods::http::handler
 							.at(nlohmann::json::json_pointer{"/http_server/authentication/basic/timeout_in_seconds"})
 							.get<int>();
 
-					// The anonymous user account must be handled in a special way because rc_check_auth_credentials
-					// doesn't support it. To get around that, the HTTP API will return a bearer token whenever the
-					// anonymous user is seen. If the iRODS zone doesn't contain an anonymous user, any request sent
-					// by the client will result in an error.
-					//
-					// The error will occur when rc_switch_user is invoked on the non-existent user.
-					if ("anonymous" == username && password.empty()) {
-						logging::trace(
-							*_sess_ptr,
-							"{}: Detected the anonymous user account. Skipping auth check and returning token.",
-							fn);
-
-						auto bearer_token = irods::http::process_stash::insert(authenticated_client_info{
-							.auth_scheme = authorization_scheme::basic,
-							.username = std::move(username),
-							.expires_at = std::chrono::steady_clock::now() + std::chrono::seconds{seconds}});
-
-						response_type res{status_type::ok, _req.version()};
-						res.set(field_type::server, irods::http::version::server_name);
-						res.set(field_type::content_type, "text/plain");
-						res.keep_alive(_req.keep_alive());
-						res.body() = std::move(bearer_token);
-						res.prepare_payload();
-
-						return _sess_ptr->send(std::move(res));
+					if (username.empty()) {
+						return _sess_ptr->send(fail(status_type::unauthorized));
 					}
 
-					if (username.empty() || password.empty()) {
+					// Reject attempts for accounts that have accumulated too many recent failures
+					// without contacting iRODS. This bounds the rate of online password guessing
+					// against a single account regardless of how many client addresses are used.
+					if (irods::http::rate_limiter::is_user_locked_out(username)) {
+						logging::warn(
+							*_sess_ptr, "{}: Too many failed authentication attempts for user [{}].", fn, username);
+						return _sess_ptr->send(too_many_attempts(_req));
+					}
+
+					// The anonymous user account must be handled in a special way because rc_check_auth_credentials
+					// doesn't support it. Instead, the HTTP API confirms that the anonymous account exists and is
+					// usable by switching a connection to it. A token is only issued if that succeeds.
+					if ("anonymous" == username && password.empty()) {
+						logging::trace(*_sess_ptr, "{}: Detected the anonymous user account.", fn);
+
+						try {
+							auto conn = irods::get_connection(username);
+						}
+						catch (const irods::exception& e) {
+							logging::error(
+								*_sess_ptr,
+								"{}: Anonymous user account is not available: {}",
+								fn,
+								e.client_display_what());
+							irods::http::rate_limiter::record_failure(username);
+							return _sess_ptr->send(fail(status_type::unauthorized));
+						}
+						catch (const std::exception& e) {
+							logging::error(*_sess_ptr, "{}: Anonymous user account is not available: {}", fn, e.what());
+							irods::http::rate_limiter::record_failure(username);
+							return _sess_ptr->send(fail(status_type::unauthorized));
+						}
+
+						return _sess_ptr->send(issue_bearer_token(_req, std::move(username), seconds));
+					}
+
+					if (password.empty()) {
+						irods::http::rate_limiter::record_failure(username);
 						return _sess_ptr->send(fail(status_type::unauthorized));
 					}
 
@@ -201,7 +275,8 @@ namespace irods::http::handler
 							auto conn = irods::get_connection(rodsadmin_username);
 
 							if (const auto ec = rc_check_auth_credentials(static_cast<RcComm*>(conn), &input, &correct);
-							    ec < 0) {
+							    ec < 0)
+							{
 								logging::error(
 									*_sess_ptr,
 									"{}: Error verifying native authentication credentials for user [{}]: error code "
@@ -235,22 +310,11 @@ namespace irods::http::handler
 					}
 
 					if (!login_successful) {
+						irods::http::rate_limiter::record_failure(username);
 						return _sess_ptr->send(fail(status_type::unauthorized));
 					}
 
-					auto bearer_token = irods::http::process_stash::insert(authenticated_client_info{
-						.auth_scheme = authorization_scheme::basic,
-						.username = std::move(username),
-						.expires_at = std::chrono::steady_clock::now() + std::chrono::seconds{seconds}});
-
-					response_type res{status_type::ok, _req.version()};
-					res.set(field_type::server, irods::http::version::server_name);
-					res.set(field_type::content_type, "text/plain");
-					res.keep_alive(_req.keep_alive());
-					res.body() = std::move(bearer_token);
-					res.prepare_payload();
-
-					return _sess_ptr->send(std::move(res));
+					return _sess_ptr->send(issue_bearer_token(_req, std::move(username), seconds));
 				}
 
 				// Fail case
