@@ -43,7 +43,9 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <span>
+#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -699,6 +701,10 @@ namespace irods
 
 		logging::trace("{}: Successfully changed identity associated with connection to [{}].", __func__, _username);
 
+		// Do not rely on the identity switch alone to drop a ticket enabled by the previous
+		// request. See clear_ticket_if_enabled() for details.
+		clear_ticket_if_enabled(*static_cast<RcComm*>(conn));
+
 		return irods::http::connection_facade{std::move(conn)};
 	} // get_connection
 
@@ -707,6 +713,17 @@ namespace irods
 		irods::http::log::error("{}: {}: {}", __func__, what, ec.message());
 	} // fail
 
+	namespace
+	{
+		// Pooled connections on which a session ticket is currently enabled. rc_switch_user
+		// disables tickets when the identity changes, but consecutive requests from clients
+		// sharing one identity (e.g. "anonymous") may reuse a connection without an identity
+		// change. Tracking the connections lets get_connection() clear a ticket left behind
+		// by the previous request before handing the connection to the next one.
+		std::mutex g_ticketed_comms_mtx; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+		std::unordered_set<const RcComm*> g_ticketed_comms; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+	} // anonymous namespace
+
 	auto enable_ticket(RcComm& _comm, const std::string& _ticket) -> int
 	{
 		TicketAdminInput input{};
@@ -714,6 +731,44 @@ namespace irods
 		input.arg2 = const_cast<char*>(_ticket.c_str()); // NOLINT(cppcoreguidelines-pro-type-const-cast)
 		input.arg3 = const_cast<char*>(""); // NOLINT(cppcoreguidelines-pro-type-const-cast)
 
-		return rcTicketAdmin(&_comm, &input);
+		const auto ec = rcTicketAdmin(&_comm, &input);
+
+		if (ec >= 0) {
+			const std::scoped_lock lk{g_ticketed_comms_mtx};
+			if (_ticket.empty()) {
+				g_ticketed_comms.erase(&_comm);
+			}
+			else {
+				g_ticketed_comms.insert(&_comm);
+			}
+		}
+
+		return ec;
 	} // enable_ticket
+
+	auto disable_ticket(RcComm& _comm) -> int
+	{
+		// Setting an empty session ticket clears the ticket associated with the connection.
+		return enable_ticket(_comm, "");
+	} // disable_ticket
+
+	auto clear_ticket_if_enabled(RcComm& _comm) -> void
+	{
+		bool had_ticket = false;
+
+		{
+			const std::scoped_lock lk{g_ticketed_comms_mtx};
+			had_ticket = g_ticketed_comms.contains(&_comm);
+		}
+
+		if (!had_ticket) {
+			return;
+		}
+
+		if (const auto ec = disable_ticket(_comm); ec < 0) {
+			// The connection stays in the tracking set so that clearing is retried on the
+			// next use. rc_switch_user still protects against cross-user reuse.
+			irods::http::log::error("{}: Could not clear session ticket on pooled connection: {}", __func__, ec);
+		}
+	} // clear_ticket_if_enabled
 } // namespace irods

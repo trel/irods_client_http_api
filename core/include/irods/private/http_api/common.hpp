@@ -223,6 +223,13 @@ namespace irods
 
 	auto enable_ticket(RcComm& _comm, const std::string& _ticket) -> int;
 
+	/// Clears the session ticket associated with the connection, if any.
+	auto disable_ticket(RcComm& _comm) -> int;
+
+	/// Clears the session ticket on the connection if enable_ticket() was previously used
+	/// to enable one on it. Logs and continues if the ticket cannot be cleared.
+	auto clear_ticket_if_enabled(RcComm& _comm) -> void;
+
 	/// Copies \p _src into the fixed-size buffer \p _dst, guaranteeing null-termination.
 	///
 	/// Inputs that do not fit are rejected rather than silently truncated. Truncating a
