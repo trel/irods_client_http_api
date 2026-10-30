@@ -138,9 +138,11 @@ curl http://localhost:<port>/irods-http-api/<version>/collections \
     -H 'Authorization: Bearer <token>' \
     --data-urlencode 'op=stat' \
     --data-urlencode 'lpath=<string>' \
-    --data-urlencode 'ticket=<string>' \ # Optional.
+    --data-urlencode 'ticket=<string>' \ # Optional. See the note on tickets below.
     -G
 ```
+
+The ticket may instead be supplied in the `irods-api-request-ticket` request header. This is recommended for GET requests, since query strings are commonly recorded by proxies, access logs and browser history.
 
 If `ticket` is passed a valid ticket string, it will be enabled before carrying out the operation.
 
@@ -185,9 +187,11 @@ curl http://localhost:<port>/irods-http-api/<version>/collections \
     --data-urlencode 'op=list' \
     --data-urlencode 'lpath=<string>' \
     --data-urlencode 'recurse=<integer>' \ # 0 or 1. Defaults to 0. Optional.
-    --data-urlencode 'ticket=<string>' \ # Optional
+    --data-urlencode 'ticket=<string>' \ # Optional. See the note on tickets below.
     -G
 ```
+
+The ticket may instead be supplied in the `irods-api-request-ticket` request header. This is recommended for GET requests, since query strings are commonly recorded by proxies, access logs and browser history.
 
 #### Response
 
@@ -698,6 +702,8 @@ curl http://localhost:<port>/irods-http-api/<version>/data-objects \
     -G
 ```
 
+The ticket may instead be supplied in the `irods-api-request-ticket` request header. This is recommended for GET requests, since query strings are commonly recorded by proxies, access logs and browser history.
+
 #### Response
 
 If an HTTP status code of 200 is returned, the body of the response will contain JSON. Its structure is shown below.
@@ -916,6 +922,8 @@ curl http://localhost:<port>/irods-http-api/<version>/data-objects \
     --data-urlencode 'ticket=<string>' \ # The ticket to enable before reading the data object. Optional.
     -G
 ```
+
+The ticket may instead be supplied in the `irods-api-request-ticket` request header. This is recommended for GET requests, since query strings are commonly recorded by proxies, access logs and browser history.
 
 `resource` and `replica-number` are mutually exclusive parameters. The behavior of the operation is unspecified if both parameters are provided.
 

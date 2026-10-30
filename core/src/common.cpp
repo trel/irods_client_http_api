@@ -446,6 +446,25 @@ namespace irods::http
 		return {.client_info = std::move(*client_info)};
 	} // resolve_client_identity
 
+	namespace
+	{
+		// Tickets are bearer capabilities. Clients may supply them in the
+		// "irods-api-request-ticket" header instead of the query string or body so that
+		// they do not end up in proxy logs, access logs or browser history. A ticket given
+		// explicitly as a parameter takes precedence.
+		auto apply_ticket_header(const request_type& _req, query_arguments_type& _args) -> void
+		{
+			if (_args.contains("ticket")) {
+				return;
+			}
+
+			const auto& hdrs = _req.base();
+			if (const auto iter = hdrs.find("irods-api-request-ticket"); iter != std::end(hdrs)) {
+				_args.emplace("ticket", std::string{iter->value()});
+			}
+		} // apply_ticket_header
+	} // anonymous namespace
+
 	auto execute_operation(
 		session_pointer_type _sess_ptr,
 		request_type& _req,
@@ -477,6 +496,7 @@ namespace irods::http
 			}
 
 			if (const auto iter = _op_table_get.find(op_iter->second); iter != std::end(_op_table_get)) {
+				apply_ticket_header(_req, url.query);
 				return (iter->second)(_sess_ptr, _req, url.query);
 			}
 
@@ -524,6 +544,7 @@ namespace irods::http
 			}
 
 			if (const auto iter = _op_table_post.find(op_iter->second); iter != std::end(_op_table_post)) {
+				apply_ticket_header(_req, args);
 				return (iter->second)(_sess_ptr, _req, args);
 			}
 
