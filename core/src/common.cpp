@@ -587,6 +587,7 @@ namespace irods
 				irods_client_config.at(json_pointer{"/proxy_admin_account/username"}).get_ref<const std::string&>();
 			static auto rodsadmin_password =
 				irods_client_config.at(json_pointer{"/proxy_admin_account/password"}).get_ref<const std::string&>();
+			static const auto scheme = irods_client_config.value("authentication_scheme", std::string{"native"});
 
 			irods::experimental::client_connection conn{
 				irods::experimental::defer_authentication,
@@ -602,8 +603,8 @@ namespace irods
 			const auto ec = rc_authenticate_client(
 				conn_ptr,
 				nlohmann::json{
-					{"scheme", "native"},
-					{irods::AUTH_PASSWORD_KEY, rodsadmin_password},
+					{"scheme", scheme},
+					{scheme == "irods" ? "password" : irods::AUTH_PASSWORD_KEY, rodsadmin_password},
 				}.dump().c_str());
 			// clang-format on
 #else

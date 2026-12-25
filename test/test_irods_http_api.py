@@ -227,6 +227,20 @@ class test_authenticate_endpoint(unittest.TestCase):
                 self.logger.debug(r.content)
                 self.assertEqual(r.status_code, 401)
 
+    def test_rodsuser_password_issues_usable_bearer_token(self):
+        user = config.test_config['rodsuser']
+        r = requests.post(self.url_endpoint, auth=(user['username'], user['password']))
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.text)
+
+        r = requests.get(f'{self.url_base}/info',
+                         headers={'Authorization': f'Bearer {r.text}'})
+        self.assertEqual(r.status_code, 200)
+
+        r = requests.post(self.url_endpoint,
+                          auth=(user['username'], user['password'] + '_invalid'))
+        self.assertEqual(r.status_code, 401)
+
     def test_server_reports_error_when_http_method_is_not_supported(self):
         methods = [
             requests.head,

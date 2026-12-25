@@ -72,6 +72,10 @@ if (IRODS_VERSION VERSION_GREATER_EQUAL 4.90.0)
   add_compile_definitions(IRODS_DEV_PACKAGE_IS_AT_LEAST_IRODS_5)
 endif()
 
+if (IRODS_VERSION VERSION_GREATER_EQUAL 5.1.0)
+  add_compile_definitions(IRODS_DEV_PACKAGE_SUPPORTS_IRODS_AUTHENTICATION)
+endif()
+
 option(IRODS_ENABLE_ADDRESS_SANITIZER "Enables detection of memory leaks and other features provided by Address Sanitizer." OFF)
 if (IRODS_ENABLE_ADDRESS_SANITIZER)
   # Make sure the correct llvm-symbolizer binary is available to Address Sanitizer. This binary

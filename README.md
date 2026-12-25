@@ -422,6 +422,15 @@ Notice how some of the configuration values are wrapped in angle brackets (e.g. 
         // See the "connection_pool" option for additional details.
         "enable_4_2_compatibility": false,
 
+        // iRODS server authentication scheme for both the proxy admin
+        // connections and HTTP Basic credential checks. Defaults to "native"
+        // if omitted. "irods" requires iRODS 5.1+ client/server, a password
+        // in the new credentials table, and TLS with CS_NEG_REQUIRE. The
+        // "irods" scheme cannot be used with 4.2 compatibility mode.
+        // Unlike native, Basic logins with "irods" establish a temporary
+        // connection to verify the user's password.
+        "authentication_scheme": "native",
+
         // The credentials for the rodsadmin user that will act as a proxy
         // for all authenticated users.
         "proxy_admin_account": {

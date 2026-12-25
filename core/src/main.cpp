@@ -410,6 +410,9 @@ constexpr auto default_jsonschema() -> std::string_view
                 "enable_4_2_compatibility": {
                     "type": "boolean"
                 },
+                "authentication_scheme": {
+                    "enum": ["native", "irods"]
+                },
                 "proxy_admin_account": {
                     "type": "object",
                     "properties": {
@@ -556,6 +559,7 @@ auto print_configuration_template() -> void
         }},
 
         "enable_4_2_compatibility": false,
+        "authentication_scheme": "native",
 
         "proxy_admin_account": {{
             "username": "<string>",
@@ -679,6 +683,30 @@ auto config_meets_post_jsonschema_validation_requirements(const json& _config) -
 {
 	bool valid = true;
 
+	const auto scheme = _config.at("irods_client").value("authentication_scheme", std::string{"native"});
+	if (scheme != "native" && scheme != "irods") {
+		logging::error("Unsupported iRODS authentication scheme [{}].", scheme);
+		valid = false;
+	}
+	if (scheme == "irods") {
+#ifndef IRODS_DEV_PACKAGE_SUPPORTS_IRODS_AUTHENTICATION
+		logging::error("The irods authentication scheme requires an iRODS 5.1+ client library.");
+		valid = false;
+#endif
+		if (_config.at(json::json_pointer{"/irods_client/enable_4_2_compatibility"}).get<bool>()) {
+			logging::error("The irods authentication scheme is incompatible with iRODS 4.2 compatibility mode.");
+			valid = false;
+		}
+		// The new scheme transmits password and session-token material. Do not
+		// allow an accidental cleartext connection to a server requiring TLS.
+		if (_config.value(json::json_pointer{"/irods_client/tls/client_server_policy"},
+		                  std::string{"CS_NEG_REFUSE"}) != "CS_NEG_REQUIRE") {
+			logging::error("The irods authentication scheme requires irods_client.tls.client_server_policy "
+			               "to be CS_NEG_REQUIRE.");
+			valid = false;
+		}
+	}
+
 	{
 		const auto max_streams =
 			_config.at(json::json_pointer{"/irods_client/max_number_of_parallel_write_streams"}).get<int>();
@@ -784,6 +812,7 @@ auto init_irods_connection_pool(const json& _config) -> std::unique_ptr<irods::c
 	const auto& conn_pool = client.at("connection_pool");
 	const auto& rodsadmin = client.at("proxy_admin_account");
 	const auto& username = rodsadmin.at("username").get_ref<const std::string&>();
+	const auto scheme = client.value("authentication_scheme", std::string{"native"});
 
 	irods::connection_pool_options opts;
 
@@ -805,14 +834,14 @@ auto init_irods_connection_pool(const json& _config) -> std::unique_ptr<irods::c
 		client.at("port").get<int>(),
 		irods::experimental::fully_qualified_username{username, zone},
 		irods::experimental::fully_qualified_username{username, zone},
-		[pw = rodsadmin.at("password").get<std::string>()](RcComm& _comm) mutable {
+		[pw = rodsadmin.at("password").get<std::string>(), scheme](RcComm& _comm) mutable {
 #ifdef IRODS_DEV_PACKAGE_IS_AT_LEAST_IRODS_5
 			// clang-format off
 			const auto ec = rc_authenticate_client(
 				&_comm,
 				nlohmann::json{
-					{"scheme", "native"},
-					{irods::AUTH_PASSWORD_KEY, pw},
+					{"scheme", scheme},
+					{scheme == "irods" ? "password" : irods::AUTH_PASSWORD_KEY, pw},
 				}.dump().c_str());
 			// clang-format on
 #else

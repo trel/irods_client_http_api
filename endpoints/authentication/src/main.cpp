@@ -153,11 +153,15 @@ namespace irods::http::handler
 								.get_ref<const std::string&>();
 						static const auto& zone =
 							config.at(json_pointer{"/irods_client/zone"}).get_ref<const std::string&>();
+						static const auto scheme =
+							config.at("irods_client").value("authentication_scheme", std::string{"native"});
 
-						if (config.at(json_pointer{"/irods_client/enable_4_2_compatibility"}).get<bool>()) {
+						if (scheme == "irods" ||
+						    config.at(json_pointer{"/irods_client/enable_4_2_compatibility"}).get<bool>())
+						{
 							// When operating in 4.2 compatibility mode, all we can do is create a new iRODS connection
-							// and authenticate using the client's username and password. iRODS 4.2 does not provide an
-							// API for checking native authentication credentials.
+							// and authenticate using the client's username and password. The same is true for
+							// "irods": rc_check_auth_credentials only checks native credentials.
 
 							const auto& host =
 								config.at(json_pointer{"/irods_client/host"}).get_ref<const std::string&>();
@@ -172,8 +176,8 @@ namespace irods::http::handler
 								(rc_authenticate_client(
 									 static_cast<RcComm*>(conn),
 									 nlohmann::json{
-										 {"scheme", "native"},
-										 {irods::AUTH_PASSWORD_KEY, password},
+										 {"scheme", scheme},
+										 {scheme == "irods" ? "password" : irods::AUTH_PASSWORD_KEY, password},
 									 }.dump().c_str()) == 0);
 							// clang-format on
 #else
